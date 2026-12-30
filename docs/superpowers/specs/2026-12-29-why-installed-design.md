@@ -210,19 +210,27 @@ What this cannot settle:
 - If the hook failed to write the line of an install, an unused line of the same
   command and user from less than 30 minutes before, on the clock, can take its
   place.
-- If the clocks change between the hook and apt's entry, the folder is unknown.
+- If the clocks go forward by 30 minutes or more, or back by up to an hour, between
+  the hook and apt's entry, the folder is unknown.
 
 Accepted as too unlikely to be worth a fix:
 
 - Which lines are used is worked out from the logs that still exist. So if the hook
   failed to write the line of an install, the same command ran less than 30 minutes
-  before it, and the entry of that earlier run is in an older log that is now gone,
-  the next import can give the install the earlier run's folder and time zone. Ubuntu
-  starts a new log each month and keeps 12 old ones, so this takes about a year,
-  unless someone deletes a log. A fix would save the used lines in the database.
-- In the hour that repeats when clocks go back, the same command run twice, an hour
-  apart to within a second or so, can give the first install the second one's folder
-  and time.
+  before it, and the entry of that earlier run is in an older log that is now gone
+  while the install's own log is still there, the next import can give the install the
+  earlier run's folder and time zone. Ubuntu starts a new log each month and keeps 12
+  old ones, so this takes about a year, unless someone deletes a log. A fix would save
+  the used lines in the database.
+- After clocks go back, for summer time, a move west or by hand, the same command can
+  run again when the clock shows the same second as the first time, give or take a
+  second or so. The first install can then get the second one's folder and time.
+- If the clocks go back by more than an hour in the moment between the hook and apt's
+  entry, an unused line of the same command and user from less than 30 minutes before,
+  on the new clock, can give the install a wrong folder and time.
+- Whether a logged command is long enough to have been cut is counted after each
+  unreadable byte became three. So a short command with many bytes that are not UTF-8
+  can match a longer one that starts the same.
 - On Ubuntu 26.04, `date` is a different program and reads some unusual time zone
   settings differently from apt: a `TZ` such as `EST5EDT` or `CET-1CEST`, a zone name
   in the wrong case, or a `TZDIR` that is missing or has other zone files. The hook
