@@ -24,7 +24,17 @@ test-install: build
 #   make update                              bring it in line with the manifests
 #   make update CRATE=name                   update one crate
 #   make update CRATE=name VERSION=x.y.z     set one crate to one version
+# The values reach the recipe in the environment, so that the shell never reads
+# them as code. `--precise=` and `--` keep cargo from reading them as options.
+update: export UPDATE_CRATE = $(CRATE)
+update: export UPDATE_VERSION = $(VERSION)
 update:
 	$(if $(VERSION),$(if $(CRATE),,$(error VERSION needs CRATE=name)))
-	docker compose run --rm --build update cargo update \
-		$(if $(CRATE),'$(CRATE)' $(if $(VERSION),--precise '$(VERSION)'),--workspace)
+	if [ -n "$$UPDATE_VERSION" ]; then \
+		set -- --precise="$$UPDATE_VERSION" -- "$$UPDATE_CRATE"; \
+	elif [ -n "$$UPDATE_CRATE" ]; then \
+		set -- -- "$$UPDATE_CRATE"; \
+	else \
+		set -- --workspace; \
+	fi; \
+	docker compose run --rm --build update cargo update "$$@"
