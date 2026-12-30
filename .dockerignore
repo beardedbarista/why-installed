@@ -1,0 +1,6 @@
+# The image needs only what `cargo fetch` reads. The tree is mounted at run time.
+*
+!Cargo.toml
+!Cargo.lock
+!hook/Cargo.toml
+!cli/Cargo.toml

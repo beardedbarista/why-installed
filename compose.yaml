@@ -1,0 +1,29 @@
+# Run these through `make`. Neither service gets a network, the Docker socket or
+# extra privileges. The image's entry point runs each command as the owner of
+# the mounted folder, under both rootless and regular Docker.
+name: why-installed
+
+x-tools: &tools
+  build: .
+  image: why-installed-tools
+  init: true
+  network_mode: none
+  volumes:
+    - .:/work
+  environment:
+    CARGO_TARGET_DIR: /work/.cache/target
+
+services:
+  check:
+    <<: *tools
+    command: ["scripts/check.sh"]
+
+  build:
+    <<: *tools
+    command:
+      - sh
+      - -c
+      - >-
+        cargo build --release --locked &&
+        install -D -m 755 -t dist
+        "$$CARGO_TARGET_DIR/release/hook" "$$CARGO_TARGET_DIR/release/why-installed"

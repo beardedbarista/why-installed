@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["hook", "cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+# Every member opts in with `[lints] workspace = true`; scripts/check-lints.sh checks it.
+[workspace.lints.rust]
+unknown_lints = { level = "deny", priority = -100 }
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
+wildcard_enum_match_arm = "deny"
+print_stdout = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+overflow-checks = true

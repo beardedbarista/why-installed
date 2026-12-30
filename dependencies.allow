@@ -1,0 +1,14 @@
+# Every outside crate in the build, as `name version`. See CLAUDE.md before adding one.
+# In the finished program:
+bitflags 2.13.3
+fallible-iterator 0.3.0
+fallible-streaming-iterator 0.1.9
+libsqlite3-sys 0.41.0
+rusqlite 0.44.0
+smallvec 1.16.7
+# Only while building:
+cc 1.16.0
+find-msvc-tools 0.1.18
+pkg-config 0.3.34
+shlex 2.0.1
+vcpkg 0.2.15
