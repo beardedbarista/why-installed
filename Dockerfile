@@ -54,13 +54,14 @@ RUN mkdir -p hook/src cli/src \
 ENV CARGO_NET_OFFLINE=true
 
 # A fresh machine for the install tests: an invented user with sudo, in the adm
-# group, and a project folder.
+# group, and a project folder. Sudo keeps the caller's limit on core files, which
+# compose.yaml sets. It would otherwise set it to 0.
 FROM $UBUNTU AS install-test
 RUN apt-get update \
  && apt-get install -y --no-install-recommends sudo \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --shell /bin/bash --groups sudo,adm sam \
- && echo 'sam ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/sam \
+ && printf '%s\n' 'sam ALL=(ALL) NOPASSWD: ALL' 'Defaults rlimit_core=user' >/etc/sudoers.d/sam \
  && chmod 440 /etc/sudoers.d/sam \
  && install -d -o sam -g sam /home/sam/web \
  # The image deletes downloaded packages, which a real machine does not. The

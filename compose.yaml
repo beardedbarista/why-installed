@@ -64,6 +64,10 @@ services:
     # which root has on a real machine and Docker withholds by default.
     cap_add:
       - SYS_PTRACE
+    # One scenario crashes a program on purpose. A limit of exactly 1 keeps the
+    # host's crash handler out of it. At 0, a handler that is a pipe still runs.
+    ulimits:
+      core: 1
     volumes:
       - ./dist:/work/dist:ro
       - ./scripts:/work/scripts:ro
