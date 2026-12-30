@@ -939,6 +939,48 @@ mod tests {
         );
     }
 
+    /// The nearest cases to those above that must still match: a line that seems
+    /// later than the entry and cannot be its own.
+    #[test]
+    fn a_line_that_cannot_be_the_own_one_casts_no_doubt() {
+        let own = || hook(99_000, "/home/sam/web");
+        let later = || hook(100_010, "/home/sam/b");
+        let other_command = HookLine {
+            command: b"apt install vim".to_vec(),
+            ..later()
+        };
+        let other_user = HookLine {
+            uid: 1001,
+            ..later()
+        };
+        for other in [other_command, other_user] {
+            let hooks = [own(), other];
+            assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
+        }
+        // Written before the own line, when the clocks were an hour ahead.
+        let earlier = hook_in(98_000, 3_600, "/home/sam/a");
+        let hooks = [earlier, own()];
+        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
+    }
+
+    /// "Between the line and the moment that apt then started" takes in that
+    /// second itself, and the order of writing within one second.
+    #[test]
+    fn a_line_written_up_to_the_second_apt_started_overtakes() {
+        let own = || hook(99_000, "/home/sam/web");
+        let upgrade = |time: i64| HookLine {
+            command: b"apt upgrade".to_vec(),
+            ..unzoned(time, "/home/sam/a")
+        };
+        for time in [99_000, 100_000] {
+            let hooks = [own(), upgrade(time)];
+            assert_eq!(folders(&[at(100_000)], &hooks), [None], "{time}");
+        }
+        // Written before the own line, in the same second.
+        let hooks = [upgrade(99_000), own()];
+        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
+    }
+
     #[test]
     fn finds_both_folders_of_a_command_run_twice_in_an_hour() {
         let hooks = [hook(1_000, "/home/sam/a"), hook(1_600, "/home/sam/b")];
