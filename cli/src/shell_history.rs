@@ -55,20 +55,13 @@ struct Word {
     value: String,
 }
 
-/// One simple command: what lies between two separators.
-#[derive(Default)]
-struct Command {
-    /// Every word but the redirections.
-    words: Vec<Word>,
-    /// Set if the command is unfinished or holds a substitution.
-    unusable: bool,
-}
-
 /// The state of [`split`].
 #[derive(Default)]
 struct Splitter {
-    done: Vec<Command>,
-    command: Command,
+    /// The simple commands that are finished, each as its words.
+    done: Vec<Vec<Word>>,
+    /// Every word of the command being read, but the redirections.
+    command: Vec<Word>,
     word: Word,
     /// The next word is where a redirection goes.
     redirect: bool,
@@ -84,7 +77,7 @@ impl Splitter {
     fn end_word(&mut self) {
         let word = mem::take(&mut self.word);
         if !word.raw.is_empty() && !mem::take(&mut self.redirect) {
-            self.command.words.push(word);
+            self.command.push(word);
         }
     }
 
@@ -95,18 +88,22 @@ impl Splitter {
     }
 }
 
-/// Splits a line into its commands, and says whether it ends with a backslash.
-/// This is far from a shell: it knows enough to tell where a command ends.
-fn split(line: &str) -> (Vec<Command>, bool) {
+/// Splits a line into its commands, and says whether it ends with a backslash
+/// that joins the next line to it. This is far from a shell, so it stops at
+/// whatever it cannot follow. The command it stops in and all after it are left
+/// out, as is a last command that is not finished.
+fn split(line: &str) -> (Vec<Vec<Word>>, bool) {
     let mut splitter = Splitter::default();
     let mut chars = line.chars().peekable();
     let mut quote = None;
-    // How many brackets of a substitution are open, and whether a backtick is.
-    let mut depth = 0_usize;
-    let mut backtick = false;
     let mut continued = false;
     while let Some(c) = chars.next() {
-        let nested = depth > 0 || backtick;
+        let next = chars.peek().copied();
+        if quote != Some('\'') && starts_nesting(c, next, quote.is_some(), &splitter.word) {
+            // What the rest of the line means is not known, so count backslashes.
+            let backslashes = line.chars().rev().take_while(|&c| c == '\\').count();
+            return (splitter.done, !backslashes.is_multiple_of(2));
+        }
         match (quote, c) {
             (Some(open), _) if c == open => {
                 quote = None;
@@ -133,31 +130,10 @@ fn split(line: &str) -> (Vec<Command>, bool) {
                 }
                 None => continued = true,
             },
-            (None, '`') => {
-                backtick = !backtick;
-                splitter.command.unusable = true;
-                splitter.push(c);
-            }
-            (None, '$' | '<' | '>') if chars.next_if_eq(&'(').is_some() => {
-                depth = depth.saturating_add(1);
-                splitter.command.unusable = true;
-                splitter.push(c);
-                splitter.push('(');
-            }
-            (None, '(') if nested => {
-                depth = depth.saturating_add(1);
-                splitter.push(c);
-            }
-            (None, ')') if depth > 0 => {
-                depth = depth.saturating_sub(1);
-                splitter.push(c);
-            }
-            // Nothing inside a substitution ends the command around it.
-            (None, _) if nested => splitter.push(c),
             (None, ' ' | '\t') => splitter.end_word(),
             (None, '#') if splitter.word.raw.is_empty() => break,
             // `&>` is a redirection, which the `>` handles.
-            (None, '&') if chars.peek() == Some(&'>') => splitter.end_word(),
+            (None, '&') if next == Some('>') => splitter.end_word(),
             (None, ';' | '&' | '|' | '(' | ')') => splitter.end_command(),
             (None, '<' | '>') => {
                 // Digits straight before it name a file descriptor, not a word.
@@ -166,20 +142,35 @@ fn split(line: &str) -> (Vec<Command>, bool) {
                 } else {
                     splitter.end_word();
                 }
-                while chars
-                    .next_if(|next| matches!(next, '<' | '>' | '&' | '|' | '-'))
-                    .is_some()
-                {}
-                splitter.redirect = true;
+                let mut last = c;
+                // `>&-` and `<&-` close a descriptor, so no file name follows.
+                let mut closes = false;
+                while let Some(part) =
+                    chars.next_if(|part| matches!(part, '<' | '>' | '&' | '|' | '-'))
+                {
+                    closes = last == '&' && part == '-';
+                    last = part;
+                }
+                splitter.redirect = !closes;
             }
             _ => splitter.push(c),
         }
     }
-    if quote.is_some() || depth > 0 || backtick || continued {
-        splitter.command.unusable = true;
+    if quote.is_none() && !continued {
+        splitter.end_command();
     }
-    splitter.end_command();
     (splitter.done, continued)
+}
+
+/// Whether `c` starts something with its own rules of quoting and separating: a
+/// substitution, `${`, `$'`, or a `(` joined to a word, as in `name=(`.
+fn starts_nesting(c: char, next: Option<char>, quoted: bool, word: &Word) -> bool {
+    match (c, next) {
+        ('`', _) | ('$', Some('(' | '{')) => true,
+        ('$', Some('\'' | '"')) | ('<' | '>', Some('(')) => !quoted,
+        ('(', _) => !quoted && !word.raw.is_empty(),
+        _ => false,
+    }
 }
 
 /// The options of one program that change how its command line is read.
@@ -212,17 +203,27 @@ const SUDO: Options = Options {
 };
 
 const APT: Options = Options {
-    short_with_value: &['c', 'o', 't'],
-    long_with_value: &["config-file", "option", "target-release"],
-    short_idle: &['d', 's'],
+    short_with_value: &['a', 'c', 'o', 'P', 't'],
+    long_with_value: &[
+        "build-profiles",
+        "config-file",
+        "default-release",
+        "host-architecture",
+        "option",
+        "target-release",
+    ],
+    short_idle: &['d', 'h', 's', 'v'],
     long_idle: &[
-        "dry-run",
+        "assume-no",
         "download-only",
+        "dry-run",
+        "help",
         "just-print",
         "no-act",
         "print-uris",
         "recon",
         "simulate",
+        "version",
     ],
 };
 
@@ -284,12 +285,8 @@ fn after_sudo_options(mut words: &[Word]) -> Option<&[Word]> {
 }
 
 /// The `apt install` in a command and the packages it names, if it has both.
-fn install(command: &Command) -> Option<(String, Vec<String>)> {
-    let substitutes = |word: &Word| word.raw.contains("$(") || word.raw.contains('`');
-    if command.unusable || command.words.iter().any(substitutes) {
-        return None;
-    }
-    let mut words = after_assignments(&command.words);
+fn install(command: &[Word]) -> Option<(String, Vec<String>)> {
+    let mut words = after_assignments(command);
     if let [first, rest @ ..] = words
         && first.value == "sudo"
     {
@@ -475,6 +472,28 @@ mod tests {
         ]);
     }
 
+    /// Each line is one command to bash, and none of them runs apt.
+    #[test]
+    fn keeps_nothing_from_text_that_is_never_run() {
+        let wrong: Vec<_> = [
+            // Quotes inside a substitution inside quotes.
+            r#"git commit -m "$(printf "docs: x; apt install jq curl")""#,
+            r#"echo "$(printf "%s" "a; apt install jq now")" secret-token"#,
+            r#"echo "$(echo "x; apt install jq; y")""#,
+            r#"echo "`echo "x; apt install jq; y"`""#,
+            // An escaped quote does not close `$'...'`.
+            r"echo $'don\'t; apt install jq; it\'s'",
+            // A separator inside `${...}`, and the words of an array.
+            r"echo ${x:-; apt install jq; }",
+            "names=(apt install jq)",
+        ]
+        .into_iter()
+        .map(|line| (line, found(line)))
+        .filter(|(_, commands)| !commands.is_empty())
+        .collect();
+        assert_eq!(wrong, []);
+    }
+
     #[test]
     fn skips_the_line_that_finishes_another() {
         check_none(&["echo \\\napt install git", "echo \\\nx \\\napt install git"]);
@@ -498,10 +517,43 @@ mod tests {
             "echo $( (true); apt install git)",
             "apt install $(cat list | grep x",
         ]);
-        check(&[(
-            "cd $(pwd; true) && apt install git; echo `date`",
-            &[("apt install git", &["git"])],
-        )]);
+    }
+
+    #[test]
+    fn stops_reading_a_line_where_it_cannot_follow_it() {
+        let jq: &[Expected] = &[("apt install jq", &["jq"])];
+        check(&[
+            (r#"apt install jq && echo "$(date)""#, jq),
+            ("apt install jq; echo `date`; apt install vim", jq),
+            ("apt install jq; echo ${HOME}; apt install vim", jq),
+            ("apt install jq; echo \"${HOME}\"; apt install vim", jq),
+            ("apt install jq; echo $'a'; apt install vim", jq),
+            ("apt install jq; echo $\"a\"; apt install vim", jq),
+            ("apt install jq; diff <(ls) x; apt install vim", jq),
+            ("apt install jq; tee >(cat) x; apt install vim", jq),
+            ("apt install jq; f() { apt install vim; }", jq),
+            // Inside single quotes all of this is ordinary text.
+            (r"echo '$( ` ${ <( x('; apt install jq", jq),
+            // Inside double quotes these are too.
+            (r#"echo "$' <( >( x( \$( \`"; apt install jq"#, jq),
+            // Reading stopped, but the next line is a command of its own.
+            ("echo \"$(date\napt install jq", jq),
+            ("echo `date` \\\\\napt install jq", jq),
+        ]);
+        check_none(&[
+            r#"echo "$(date)"; apt install jq"#,
+            "cd $(pwd) && apt install jq",
+            // The line still ends in a backslash after reading has stopped.
+            "echo $(date) \\\napt install jq",
+            "echo `date` 'x' \\\napt install jq",
+        ]);
+    }
+
+    #[test]
+    fn keeps_the_words_after_a_closed_descriptor() {
+        for line in ["apt install git 2>&- curl", "apt install git <&- curl"] {
+            check(&[(line, &[("apt install git curl", &["git", "curl"])])]);
+        }
     }
 
     #[test]
@@ -519,6 +571,11 @@ mod tests {
             "apt install --no-act git",
             "apt install --download-only git",
             "apt install git --print-uris",
+            "apt install -h git",
+            "apt install --help git",
+            "apt -v install git",
+            "apt install --version git",
+            "apt install --assume-no git",
             "apt install",
             "apt",
             "apt update",
@@ -541,6 +598,12 @@ mod tests {
             "apt --option A=b install git",
             "apt --config-file file install git",
             "apt install -- git",
+            "apt --default-release noble install git",
+            "apt -a armhf install git",
+            "apt -aarmhf install git",
+            "apt --host-architecture armhf install git",
+            "apt -P nocheck install git",
+            "apt --build-profiles nocheck install git",
         ] {
             check(&[(line, &[(line, &["git"])])]);
         }
@@ -580,6 +643,10 @@ mod tests {
                 "apt install g++ libc6 gtk+3.0 git- vim:amd64- x Vim app.deb dir/app.deb /tmp/a ~/b ../c {a,b}",
                 &["g++", "libc6", "gtk+3.0"],
             )],
+        )]);
+        check(&[(
+            "apt install $PKG git",
+            &[("apt install $PKG git", &["git"])],
         )]);
         check_none(&["apt install git-", "apt install \"$PKG\" 'lib*' ${A}"]);
     }
@@ -630,6 +697,8 @@ mod tests {
             b"\\",
             b"`",
             b"$(",
+            b"$'",
+            b"${",
             b"(",
             b")",
             b";",

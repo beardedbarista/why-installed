@@ -204,6 +204,22 @@ End-Date: 2026-03-14  10:20:43
     }
 
     #[test]
+    fn reads_epochs_and_windows_line_endings() {
+        let text = ENTRY
+            .replace("1.16.1-1", "2:1.16.1~rc1+really1.15-2")
+            .replace('\n', "\r\n");
+        let entry = only_entry(text.as_bytes());
+        assert_eq!(entry.command.as_deref(), Some("apt install terraform"));
+        assert_eq!(
+            entry.installed,
+            [
+                installed("terraform", "2:1.16.1~rc1+really1.15-2", false),
+                installed("libexample", "2.0+dfsg-1", true),
+            ]
+        );
+    }
+
+    #[test]
     fn keeps_missing_facts_unknown() {
         let entry =
             only_entry(b"Start-Date: 2026-03-14  10:20:30\nInstall: hello:amd64 (2.10-3)\n");
