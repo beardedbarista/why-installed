@@ -139,8 +139,9 @@ allow_attributes_without_reason = "deny"
 | `rusqlite` also as a dev-dependency of `cli` | dependencies | `rusqlite as a dev-dependency` |
 | `rusqlite` with its default features on | dependencies | `rusqlite with default features on` |
 | `rusqlite` without an exact version | dependencies | `rusqlite without an exact version` |
+| A third package added to the workspace | dependencies | `must not have the member planted-member` |
 
-- [x] **Step 3: Verify.** `make plants` reports 15 of 15 caught. Replace one plant's edit with a harmless comment and confirm the runner fails, then restore it.
+- [x] **Step 3: Verify.** `make plants` reports 16 of 16 caught. Replace one plant's edit with a harmless comment and confirm the runner fails, then restore it.
 - [x] **Step 4: Commit** `Prove each check catches the bug it is for`.
 
 ---
@@ -408,7 +409,7 @@ pub fn render(items: &[Item], original_known: bool) -> String;
 **Files:** Modify `scripts/test-install.sh`, `scripts/plants.sh`, `README.md`; create `.claude/settings.json`. (`.github/workflows/check.yml` was created after Task 5.)
 
 - [ ] **Step 1: Add the full-circle test** to `make test-install`. In one container, install the hook, then install `hello` and `tree` from `/home/sam/web`, and save a note on `hello`. Check that `why hello` shows the folder and note, and export. In a second clean container, install from the list using the command in spec section 9, and check that both packages are present and marked manual.
-- [ ] **Step 2: Add three plants** and confirm `make plants` reports 18 of 18: `find_apt` returning the first apt process, `match_folders` accepting later lines, and `render` keeping newlines in notes. Each must fail at `tests` with its own test's name.
+- [ ] **Step 2: Add three plants** and confirm `make plants` reports 19 of 19: `find_apt` returning the first apt process, `match_folders` accepting later lines, and `render` keeping newlines in notes. Each must fail at `tests` with its own test's name.
 - [x] **Step 3 (done early, after Task 5): Write the CI workflow:** `make check`, `make plants`, `make test-install`, and `cargo audit` on `Cargo.lock`, on every push and once a week. Pin actions by commit, with read-only permissions.
 - [ ] **Step 4: Add the Stop hook** to `.claude/settings.json`. It runs `make check` and blocks with the failing step's output. If `stop_hook_active` is already true, it reports the failure without blocking again. Test it by breaking the formatting, seeing it block, and restoring the file.
 - [ ] **Step 5: Finish `README.md`,** started after Task 4. It should cover what it does, a short example, install and uninstall, what is recorded and where, what it cannot know, and the credit line.

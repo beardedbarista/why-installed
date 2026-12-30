@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The dependency rule: `hook` has no dependencies; `why-installed` uses only
+# The dependency rule: the workspace holds only `hook`, in hook/, and
+# `why-installed`, in cli/. `hook` has no dependencies; `why-installed` uses only
 # `hook`, by path, and `rusqlite`, at an exact version from crates.io with
 # default features off and only `bundled` on; and dependencies.allow lists every
 # outside crate.
@@ -14,14 +15,27 @@ fail() {
 }
 
 # First what the manifests declare. This needs no lock file, so a new dependency
-# is named here even before Cargo.lock lists it. It covers dev, build, optional
-# and platform-specific dependencies, and features that a package's own
-# [features] table turns on in rusqlite.
+# is named here even before Cargo.lock lists it. The members come first: any
+# member is trusted below, so another could stand in for an outside crate through
+# [patch]. It covers dev, build, optional and platform-specific dependencies, and
+# features that a package's own [features] table turns on in rusqlite.
 metadata=$(cargo metadata --no-deps --offline --format-version 1)
 problems=$(jq -r '
-  (.workspace_root + "/hook") as $hook
-  | .packages[] | .name as $package
-  | (.dependencies[]
+  (.workspace_root + "/") as $root
+  | ($root + "hook") as $hook
+  | {"hook": "hook", "why-installed": "cli"} as $folders
+  | ([.packages[].name] as $names
+      | $folders | to_entries[] | select(.key | IN($names[]) | not)
+      | "the workspace lacks the member \(.key), in \(.value)/"),
+    (.packages[] | .name as $package
+      | (.manifest_path | ltrimstr($root)) as $manifest
+      | if $folders[$package] == null then
+          "the workspace must not have the member \($package), with the manifest \($manifest)"
+        elif $manifest != "\($folders[$package])/Cargo.toml" then
+          "the member \($package) must be in \($folders[$package])/, but its manifest is \($manifest)"
+        else empty end),
+    (.packages[] | .name as $package
+    | (.dependencies[]
       | "\($package) depends on \(.name)" as $on
       | if $package == "hook" then
           "hook must have no dependencies, but has \(.name)"
@@ -46,7 +60,7 @@ problems=$(jq -r '
         end),
     (.features | to_entries[] | .key as $feature | .value[]
       | select(test("^rusqlite\\??/"))
-      | "\($package) turns on \(.) in its feature \($feature); only bundled is allowed")
+      | "\($package) turns on \(.) in its feature \($feature); only bundled is allowed"))
 ' <<<"$metadata")
 while read -r problem; do
   [[ -z $problem ]] || fail "$problem"

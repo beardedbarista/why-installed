@@ -39,6 +39,14 @@ add_dev_rusqlite() {
   append cli/Cargo.toml "[dev-dependencies]
 $line"
 }
+# Adds a third package to the workspace, one that passes the other checks.
+add_member() {
+  mkdir -p planted/src &&
+    printf '[package]\nname = "planted-member"\nedition = "2024"\n\n[lints]\nworkspace = true\n' \
+      >planted/Cargo.toml &&
+    echo '//! Planted.' >planted/src/lib.rs &&
+    sed -i '/^members = \[/s/\]/, "planted"]/' Cargo.toml
+}
 
 mkdir "$work/clean"
 tar --exclude=./.git --exclude=./.cache --exclude=./.superpowers \
@@ -128,6 +136,10 @@ plant 'default features on' 'dependencies' \
 plant 'version that is not exact' 'dependencies' \
   'why-installed depends on rusqlite without an exact version' \
   sed -i '/^rusqlite = /s/version = "=/version = "/' cli/Cargo.toml
+
+plant 'third workspace member' 'dependencies' \
+  'the workspace must not have the member planted-member' \
+  add_member
 
 plant 'error discarded with let _' 'clippy' 'let_underscore_must_use' \
   append hook/src/lib.rs 'pub fn planted() {
