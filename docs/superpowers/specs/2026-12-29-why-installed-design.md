@@ -137,6 +137,10 @@ The user ID comes from `SUDO_UID`, or the process owner if that is not set.
 Backslashes, tabs, newlines and bytes that are not valid UTF-8 are escaped. The
 line is written with a single append.
 
+If only part of the line fits, as on a nearly full disk, the hook removes that
+part again, so the log gains the whole line or nothing. A folder that has been
+deleted is recorded by its name, without the ` (deleted)` that the kernel adds.
+
 **It must never affect apt.** The configured command checks that the hook exists,
 stops it after 2 seconds, discards its output and always reports success:
 
@@ -371,6 +375,8 @@ container with apt 2.8.4 under rootless Docker, not on the owner's machine:
   install. The hook's time, in whole seconds, was not later than it.
 - The install succeeded with the hook missing, killed by a signal, exiting
   non-zero and sleeping for 60 seconds. Sleeping added about 2 seconds.
+- A real `sudo aptitude install` was recorded correctly. Its interactive screen
+  was not tried.
 - The container needs the `SYS_PTRACE` capability. Without it, root could not
   read the folder or program of `apt` or of any process above it, and the hook
   wrote nothing.
@@ -381,7 +387,6 @@ everything on the Ubuntu 24.04 base.
 **Still not verified:**
 
 - The hook has not run on the owner's machine.
-- `aptitude` has not been run in a real install.
 - `apt why` on Ubuntu 26.04 has not been tried.
 
 ## 13. Left to the builder

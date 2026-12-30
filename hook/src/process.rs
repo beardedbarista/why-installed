@@ -1,7 +1,9 @@
 //! Finds the apt process that started the hook, and the folder it was run from.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStringExt;
+use std::io::ErrorKind;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 /// What the hook needs to know about one process.
@@ -67,6 +69,26 @@ pub fn read(pid: u32) -> Option<Process> {
     })
 }
 
+/// The name of the folder that a `cwd` link in `/proc` points at. The kernel adds
+/// ` (deleted)` once the folder has been removed. A real folder may end the same
+/// way, so the suffix goes only if nothing exists at the full path.
+pub fn folder_name(mut link: Vec<u8>) -> Vec<u8> {
+    if let Some(name) = link.strip_suffix(b" (deleted)")
+        && is_missing(&link)
+    {
+        link.truncate(name.len());
+    }
+    link
+}
+
+/// Whether there is certainly nothing at `path`. Any other failure to look leaves
+/// that unknown.
+fn is_missing(path: &[u8]) -> bool {
+    fs::symlink_metadata(OsStr::from_bytes(path)).is_err_and(|error| {
+        error.kind() == ErrorKind::NotFound || error.kind() == ErrorKind::NotADirectory
+    })
+}
+
 /// The parent in `/proc/PID/status`. The same number in `stat` follows the
 /// process name, which can contain spaces and brackets.
 fn parent_of(status: &[u8]) -> Option<u32> {
@@ -90,8 +112,11 @@ fn join_arguments(cmdline: &[u8]) -> Vec<u8> {
 mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
 
-    use super::{Process, find_apt, join_arguments, parent_of};
+    use super::{Process, find_apt, folder_name, join_arguments, parent_of};
 
     fn process(parent: u32, exe: &str, folder: &str, command: &str) -> Process {
         Process {
@@ -205,6 +230,36 @@ mod tests {
         assert_eq!(parent_of(status), Some(42));
         assert_eq!(parent_of(b"Name:\tsh\n"), None);
         assert_eq!(parent_of(b"PPid:\tx\n"), None);
+    }
+
+    /// A new, empty folder for one test.
+    fn scratch(name: &str) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!("hook-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir.into_os_string().into_vec()
+    }
+
+    #[test]
+    fn drops_the_suffix_of_a_removed_folder() {
+        let dir = scratch("removed");
+        for name in ["/gone", "/gone (deleted)"] {
+            let removed = [&dir, name.as_bytes()].concat();
+            // Only the suffix the kernel added goes, even if the name ends in one.
+            let link = [&removed[..], b" (deleted)"].concat();
+            assert_eq!(folder_name(link), removed, "{name}");
+        }
+        std::fs::remove_dir(OsString::from_vec(dir)).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_real_folder_whose_name_ends_in_deleted() {
+        let dir = scratch("real");
+        let real = [&dir[..], b"/old (deleted)"].concat();
+        let path = PathBuf::from(OsString::from_vec(real.clone()));
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(folder_name(real.clone()), real);
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(OsString::from_vec(dir)).unwrap();
     }
 
     #[test]
