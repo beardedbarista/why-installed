@@ -1,7 +1,9 @@
 //! Finds the `apt install` commands in bash history.
 
+use std::iter::Peekable;
 use std::mem;
 use std::path::Path;
+use std::str::Chars;
 
 /// One `apt install` command that was typed.
 #[derive(Debug, PartialEq)]
@@ -99,7 +101,8 @@ fn split(line: &str) -> (Vec<Vec<Word>>, bool) {
     let mut continued = false;
     while let Some(c) = chars.next() {
         let next = chars.peek().copied();
-        if quote != Some('\'') && starts_nesting(c, next, quote.is_some(), &splitter.word) {
+        let in_command = !splitter.command.is_empty() || !splitter.word.raw.is_empty();
+        if quote != Some('\'') && starts_nesting(c, next, quote.is_some(), in_command) {
             // What the rest of the line means is not known, so count backslashes.
             let backslashes = line.chars().rev().take_while(|&c| c == '\\').count();
             return (splitter.done, !backslashes.is_multiple_of(2));
@@ -142,16 +145,7 @@ fn split(line: &str) -> (Vec<Vec<Word>>, bool) {
                 } else {
                     splitter.end_word();
                 }
-                let mut last = c;
-                // `>&-` and `<&-` close a descriptor, so no file name follows.
-                let mut closes = false;
-                while let Some(part) =
-                    chars.next_if(|part| matches!(part, '<' | '>' | '&' | '|' | '-'))
-                {
-                    closes = last == '&' && part == '-';
-                    last = part;
-                }
-                splitter.redirect = !closes;
+                splitter.redirect = !closes_descriptor(c, &mut chars);
             }
             _ => splitter.push(c),
         }
@@ -163,14 +157,33 @@ fn split(line: &str) -> (Vec<Vec<Word>>, bool) {
 }
 
 /// Whether `c` starts something with its own rules of quoting and separating: a
-/// substitution, `${`, `$'`, or a `(` joined to a word, as in `name=(`.
-fn starts_nesting(c: char, next: Option<char>, quoted: bool, word: &Word) -> bool {
+/// substitution, `${`, `$[`, `$'`, or a `(` anywhere but where a command starts,
+/// as in `name=(` or `f () {`.
+fn starts_nesting(c: char, next: Option<char>, quoted: bool, in_command: bool) -> bool {
     match (c, next) {
-        ('`', _) | ('$', Some('(' | '{')) => true,
+        ('`', _) | ('$', Some('(' | '{' | '[')) => true,
         ('$', Some('\'' | '"')) | ('<' | '>', Some('(')) => !quoted,
-        ('(', _) => !quoted && !word.raw.is_empty(),
+        ('(', _) => !quoted && in_command,
         _ => false,
     }
+}
+
+/// Reads the rest of the redirection operator that `first` starts: the longest
+/// of bash's `>`, `>>`, `>|`, `>&`, `<`, `<<`, `<<-`, `<<<`, `<&` and `<>`.
+/// Says whether it is `>&-` or `<&-`, which close a descriptor and so take no
+/// file name.
+fn closes_descriptor(first: char, chars: &mut Peekable<Chars>) -> bool {
+    if chars.next_if_eq(&'&').is_some() {
+        return chars.next_if_eq(&'-').is_some();
+    }
+    if first == '>' {
+        chars.next_if(|&c| matches!(c, '>' | '|'));
+    } else if chars.next_if_eq(&'<').is_some() {
+        chars.next_if(|&c| matches!(c, '<' | '-'));
+    } else {
+        chars.next_if_eq(&'>');
+    }
+    false
 }
 
 /// The options of one program that change how its command line is read.
@@ -256,7 +269,7 @@ fn read_option(option: &str, options: &Options) -> (bool, bool) {
 fn after_assignments(mut words: &[Word]) -> &[Word] {
     while let [word, rest @ ..] = words
         && let Some((name, _)) = word.raw.split_once('=')
-        && !name.is_empty()
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         words = rest;
@@ -557,6 +570,74 @@ mod tests {
     }
 
     #[test]
+    fn ends_the_command_after_a_closed_descriptor() {
+        let git: &[Expected] = &[("apt install git", &["git"])];
+        check(&[
+            ("apt install git 2>&-|grep secret", git),
+            ("apt install git 2>&-&& echo secret", git),
+            ("apt install git >&-||echo secret", git),
+            ("apt install git <&-& echo secret", git),
+            ("apt install git >-|grep secret", git),
+        ]);
+    }
+
+    #[test]
+    fn reads_each_redirection_operator() {
+        // The operator, with the file name or descriptor it takes, if any.
+        let redirections = [
+            ">log", "> log", ">>log", ">|log", ">&2", ">&-", "<in", "<<end", "<<-end", "<<<word",
+            "<&0", "<&-", "<>both", "2>&-", ">& -", "&>log", "&>>log", ">-", "<-",
+        ];
+        for redirection in redirections {
+            // What follows the redirection is still an argument.
+            check(&[(
+                &format!("apt install git {redirection} curl"),
+                &[("apt install git curl", &["git", "curl"])],
+            )]);
+            for separator in [";", "|", "||", "&&", "&", "|&"] {
+                check(&[(
+                    &format!("apt install git {redirection}{separator}echo secret"),
+                    &[("apt install git", &["git"])],
+                )]);
+            }
+        }
+    }
+
+    #[test]
+    fn takes_nothing_more_than_the_operator() {
+        check(&[
+            // `-` begins the file name here, and is the whole of it.
+            (
+                "apt install >- jq git=1",
+                &[("apt install jq git=1", &["jq", "git"])],
+            ),
+            // After `>&-` a new word starts at once.
+            (
+                "apt install git >&-curl",
+                &[("apt install git curl", &["git", "curl"])],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn stops_at_a_bracket_inside_a_command() {
+        check_none(&[
+            "f () { true; apt install jq; }",
+            "[[ a =~ (x|apt install jq) ]]",
+            "echo $[1; apt install jq ]",
+            r#"echo "$[1]"; apt install jq"#,
+            "2x=1 apt install jq",
+        ]);
+        let jq: &[Expected] = &[("apt install jq", &["jq"])];
+        check(&[
+            ("(cd x && apt install jq)", jq),
+            ("true; (apt install jq)", jq),
+            ("_x2=1 apt install jq", jq),
+            (r"echo '$[ ('; apt install jq", jq),
+        ]);
+    }
+
+    #[test]
     fn leaves_out_commands_that_install_nothing() {
         check_none(&[
             "apt install -s git",
@@ -699,6 +780,7 @@ mod tests {
             b"$(",
             b"$'",
             b"${",
+            b"$[",
             b"(",
             b")",
             b";",
