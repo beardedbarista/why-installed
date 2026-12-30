@@ -1,15 +1,17 @@
 # why-installed
 
-Remembers why each apt package was installed on an Ubuntu machine: when, from
-which project folder, with which command, and an optional note.
+You know that package you installed eight months ago? Neither do I.
 
-Months after `sudo apt install something`, the package is still there and the
-reason is gone. Apt's own log keeps the command for about a year, but never the
-folder you were working in. This tool records it at the time, and will turn the
-record into a short, commented package list for setting up a new machine.
+`why-installed` remembers for you. Every time you install something with apt on
+Ubuntu, it writes down when you did it, which folder you were in, and the exact
+command you ran. You'll be able to add a note too, for when "it seemed like a good
+idea at the time" isn't enough detail.
 
-> **Work in progress.** The part that records installs works. The commands that
-> answer questions are not written yet.
+Apt does keep its own log, but it throws it out after about a year and never
+mentions which project you were working on. The end goal is a short package list,
+with reasons, so you can set up a new machine without playing detective.
+
+> **Work in progress.** It already takes notes. It just can't answer questions yet.
 
 ## Status
 
