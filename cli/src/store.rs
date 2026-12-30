@@ -1,7 +1,8 @@
 //! The database of installs and notes.
 
-use std::fs::DirBuilder;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -136,12 +137,13 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the database, creating it and its folder if need be. Folders
-    /// created here are for this user alone.
+    /// Opens the database, creating it and its folder if need be. What is
+    /// created here is for this user alone.
     ///
     /// # Errors
     ///
-    /// If the folder or database cannot be used, or a newer version wrote it.
+    /// If the folder or database cannot be used, a newer version wrote it, or
+    /// it is another program's.
     pub fn open(path: &Path) -> Result<Store, Error> {
         if let Some(folder) = path.parent() {
             DirBuilder::new()
@@ -153,6 +155,10 @@ impl Store {
                     cause: cause.into(),
                 })?;
         }
+        create_private(path).map_err(|cause| Error::File {
+            path: path.to_path_buf(),
+            cause: cause.into(),
+        })?;
         let connection = connect(path).map_err(|cause| Error::Database {
             path: path.to_path_buf(),
             cause,
@@ -178,10 +184,12 @@ impl Store {
     /// If the database fails.
     pub fn to_epoch(&self, local: &str) -> Result<Option<i64>, Error> {
         // SQLite reads far more than this shape: `now`, a bare number, and
-        // 30 February. None of those come back as they went in.
+        // 30 February. None of those come back as they went in. A signed year
+        // does, but is longer than the shape.
         self.connection
             .query_row(
                 "SELECT iif(
+                     length(?1) = 19 AND
                      datetime(unixepoch(?1, 'utc'), 'unixepoch', 'localtime') = ?1,
                      unixepoch(?1, 'utc'),
                      NULL
@@ -294,6 +302,23 @@ fn version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
+/// Creates an empty database file that only this user can read, unless there
+/// is a file already. SQLite would create one that others can read, and gives
+/// its journal the mode of the database.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    match created {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        // A file that is there is not opened: closing it would drop the locks
+        // that SQLite holds on it.
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
 /// Opens the database and makes sure it has the tables.
 fn connect(path: &Path) -> Result<Connection, Cause> {
     let mut connection = Connection::open(path)?;
@@ -304,6 +329,12 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
         // Another process may have made the tables while this one waited.
         found = version(&transaction)?;
         if found == 0 {
+            let objects: i64 =
+                transaction
+                    .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+            if objects != 0 {
+                return Err("it is not a why-installed database".into());
+            }
             transaction.execute_batch(SCHEMA)?;
             transaction.commit()?;
             found = VERSION;
@@ -323,14 +354,17 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
     const COUNT: &str = "SELECT count(*) FROM installs";
     let transaction = write(connection)?;
     let before: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
-    for install in installs {
-        let sql = match install.source {
-            Source::AptLog => SAVE_LOGGED,
-            Source::ShellHistory => SAVE_TYPED,
-        };
-        transaction.execute(
-            sql,
-            params![
+    // Preparing once, not for every row, keeps the write lock short. The
+    // statements borrow the transaction, so they end before the commit.
+    {
+        let mut logged = transaction.prepare(SAVE_LOGGED)?;
+        let mut typed = transaction.prepare(SAVE_TYPED)?;
+        for install in installs {
+            let statement = match install.source {
+                Source::AptLog => &mut logged,
+                Source::ShellHistory => &mut typed,
+            };
+            statement.execute(params![
                 install.package,
                 install.arch,
                 install.version,
@@ -340,8 +374,8 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
                 install.uid,
                 install.automatic,
                 install.source.name(),
-            ],
-        )?;
+            ])?;
+        }
     }
     let after: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
     transaction.commit()?;
@@ -552,6 +586,47 @@ mod tests {
         assert!(error.to_string().contains("CHECK"), "{error}");
     }
 
+    /// Bash history has times only if the user asked for them, so an undated
+    /// row is the usual kind.
+    #[test]
+    fn fills_in_an_undated_shell_history_row() {
+        let undated = || Install {
+            command: Some("apt install ripgrep".to_string()),
+            ..bare("ripgrep", Source::ShellHistory)
+        };
+        let built_for = |arch: &str| Install {
+            arch: Some(arch.to_string()),
+            ..undated()
+        };
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        assert_eq!(store.save(&[undated()]).unwrap(), 1);
+        assert_eq!(store.save(&[built_for("amd64")]).unwrap(), 0);
+        assert_eq!(store.history("ripgrep").unwrap(), [built_for("amd64")]);
+        // Neither an unknown fact nor a different one changes a known one.
+        assert_eq!(store.save(&[undated(), built_for("i386")]).unwrap(), 0);
+        assert_eq!(store.history("ripgrep").unwrap(), [built_for("amd64")]);
+    }
+
+    #[test]
+    fn two_saves_at_once_count_each_new_row_once() {
+        let scratch = Scratch::new();
+        let mut first = scratch.store();
+        let mut second = scratch.store();
+        // While this lock is held, both saves start and then wait.
+        let other = scratch.direct();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        thread::scope(|scope| {
+            let one = scope.spawn(|| first.save(&[logged(), bare("jq", Source::AptLog)]));
+            let two = scope.spawn(|| second.save(&[logged(), bare("fd-find", Source::AptLog)]));
+            thread::sleep(Duration::from_millis(200));
+            other.execute_batch("ROLLBACK").unwrap();
+            let new = one.join().unwrap().unwrap() + two.join().unwrap().unwrap();
+            assert_eq!(new, 3);
+        });
+        assert_eq!(scratch.store().diary().unwrap().len(), 3);
+    }
+
     #[test]
     fn replaces_shell_history_rows() {
         let first = || with_details(typed("apt install ripgrep", 1_000), "/tmp", 1000, false);
@@ -743,6 +818,56 @@ mod tests {
     }
 
     #[test]
+    fn creates_a_private_database_in_an_open_folder() {
+        let scratch = Scratch::new();
+        let folder = scratch.0.join("data");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = scratch.store();
+        store.save(&[logged()]).unwrap();
+        assert_eq!(mode(&scratch.database()), 0o600);
+
+        // The journal, which holds the same facts, is as private.
+        let other = scratch.direct();
+        other
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM installs")
+            .unwrap();
+        assert_eq!(mode(&folder.join("why.db-journal")), 0o600);
+    }
+
+    #[test]
+    fn leaves_the_mode_of_an_existing_database() {
+        let scratch = Scratch::new();
+        scratch.store();
+        fs::set_permissions(scratch.database(), fs::Permissions::from_mode(0o640)).unwrap();
+        scratch.store();
+        assert_eq!(mode(&scratch.database()), 0o640);
+    }
+
+    #[test]
+    fn leaves_the_database_of_another_program_alone() {
+        for tables in [
+            "CREATE TABLE songs (title TEXT)",
+            "CREATE TABLE installs (title TEXT)",
+        ] {
+            let scratch = Scratch::new();
+            fs::create_dir(scratch.0.join("data")).unwrap();
+            scratch.direct().execute_batch(tables).unwrap();
+            let before = fs::read(scratch.database()).unwrap();
+            let error = Store::open(&scratch.database()).err().unwrap().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "cannot use the database {}: it is not a why-installed database",
+                    scratch.database().display()
+                ),
+                "{tables}"
+            );
+            assert_eq!(fs::read(scratch.database()).unwrap(), before, "{tables}");
+        }
+    }
+
+    #[test]
     fn names_the_folder_it_cannot_create() {
         let scratch = Scratch::new();
         let file = scratch.0.join("file");
@@ -770,6 +895,8 @@ mod tests {
             "2026-03-14 10:20:30 ",
             "2026-03-14 10:20:30Z",
             "2026-03-14 10:20:30.5",
+            // A signed year is not the shape either.
+            "-0001-01-01 12:00:00",
         ] {
             assert_eq!(store.to_epoch(text).unwrap(), None, "{text:?}");
         }
