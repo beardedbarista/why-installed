@@ -1,6 +1,6 @@
 # why-installed Implementation Plan
 
-> **For agentic workers:** This project uses the Orchestration section of `../CLAUDE.md`: each task goes to `implementer`, then `qa-tester`, then `reviewer`. Steps use checkbox (`- [ ]`) syntax for tracking. Read the spec as well as your task.
+> **For agentic workers:** This project uses the Orchestration section of the owner's `../CLAUDE.md`, which is outside this repository (`docs/keep/setup-orchestrator.sh` holds the same text): each task goes to `implementer`, then `qa-tester`, then `reviewer`. Steps use checkbox (`- [ ]`) syntax for tracking. Read the spec as well as your task.
 
 **Goal:** A command-line tool that remembers why each apt package was installed and exports a commented package list for a new machine.
 
@@ -93,6 +93,7 @@ arithmetic_side_effects = "deny"
 as_conversions = "deny"
 map_err_ignore = "deny"
 let_underscore_must_use = "deny"
+unused_result_ok = "deny"
 wildcard_enum_match_arm = "deny"
 print_stdout = "deny"
 allow_attributes = "deny"

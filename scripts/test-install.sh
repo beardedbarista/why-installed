@@ -312,6 +312,9 @@ scenario_reinstall() {
   sudo ln -s /tmp "$dir"
   refuses_log 'a link as the log folder' "$dir is a symbolic link"
   sudo rm "$dir"
+  sudo touch "$dir"
+  refuses_log 'a file as the log folder' "$dir is not a folder"
+  sudo rm "$dir"
   same 'the file a link pointed at keeps its owner and mode' 'root:root 600' \
     "$(stat -c '%U:%G %a' "$secret")"
 
@@ -356,6 +359,10 @@ scenario_uninstall() {
   else
     fail 'the log remains after uninstall' "$kept" "$(sudo cat "$log" 2>&1)"
   fi
+
+  quietly sudo /work/scripts/hook.sh install
+  check_install 'installed again after uninstall' sl
+  same 'installed again: the old line is kept and one is added (lines)' 2 "$(log_lines)"
 }
 
 # check_new_line WHAT BEFORE FOLDER UID COMMAND: exactly one line was added to

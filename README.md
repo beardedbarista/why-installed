@@ -44,9 +44,9 @@ No note yet. Why did you install it? >
 
 ## How it works
 
-Apt runs a small program, the hook, before each install. The hook finds the apt
-command that started it, and adds one line to a log: the time, the user, the
-folder and the command. Later, a separate program that needs no root access will
+Apt runs a small program, the hook, before each install, upgrade or removal. The
+hook finds the apt command that started it, and adds one line to a log: the time,
+the user, the folder and the command. Later, a separate program that needs no root access will
 combine that with apt's own logs and your bash history.
 
 Two rules matter more than the rest:
@@ -68,9 +68,10 @@ make build
 sudo scripts/hook.sh install
 ```
 
-Installs you run with `apt`, `apt-get` or `aptitude` are then recorded in
-`/var/log/why-installed/hook.log`. Only root and the `adm` group can read it,
-because it holds folder names. Nothing is sent over the network.
+Installs, upgrades and removals you run with `apt`, `apt-get` or `aptitude` are
+then recorded in `/var/log/why-installed/hook.log`. Only root and the `adm` group
+can read it, because it holds folder names and commands. Nothing is sent over the
+network.
 
 To remove the hook and keep the log:
 
@@ -82,7 +83,8 @@ Automatic updates are not recorded, because they have no meaningful folder.
 
 ## Development
 
-Everything runs in Docker, so the checks use the same compiler everywhere.
+Everything runs in Docker, so the checks use the same compiler everywhere. So far
+it has only been run with rootless Docker.
 
 | Command | What it does |
 |---|---|
