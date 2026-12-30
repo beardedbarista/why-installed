@@ -21,8 +21,20 @@ need_root() {
   ((EUID == 0)) || die "this needs root: sudo scripts/hook.sh $1"
 }
 
+# The log must be a plain file in a real folder. The hook could not write to
+# anything else, and through a link, chown and chmod would change another file.
+check_log_path() {
+  local path
+  for path in "$log_dir" "$log"; do
+    [[ ! -L $path ]] || die "$path is a symbolic link"
+  done
+  [[ ! -e $log_dir || -d $log_dir ]] || die "$log_dir is not a folder"
+  [[ ! -e $log || -f $log ]] || die "$log is not a regular file"
+}
+
 install_hook() {
   [[ -f dist/hook ]] || die 'dist/hook is missing: run `make build` first'
+  check_log_path
 
   install -d -m 755 -o root -g root "${program%/*}"
   install -m 755 -o root -g root dist/hook "$program"

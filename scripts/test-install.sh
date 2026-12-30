@@ -270,6 +270,20 @@ state() {
   sudo sha256sum "$program" "$config" "$log"
 }
 
+# refuses_log WHAT WHY: hook.sh must refuse to install, say why, and install nothing.
+refuses_log() {
+  local status=0 message
+  message=$(sudo /work/scripts/hook.sh install 2>&1) || status=$?
+  same "hook.sh with $1 exits" 2 "$status"
+  same "hook.sh with $1 says why" "hook.sh: $2" "$message"
+  if [[ -e $config || -e $program ]]; then
+    fail "hook.sh with $1 installs nothing" 'no program or configuration' 'one of them'
+    sudo rm -f "$config" "$program"
+  else
+    pass "hook.sh with $1 installs nothing"
+  fi
+}
+
 scenario_reinstall() {
   local status=0 message
   message=$(/work/scripts/hook.sh install 2>&1) || status=$?
@@ -284,6 +298,22 @@ scenario_reinstall() {
   same 'hook.sh without dist/hook exits' 2 "$status"
   same 'hook.sh without dist/hook says what to run' \
     'hook.sh: dist/hook is missing: run `make build` first' "$message"
+
+  # A log path that is not a plain file: refused before anything is changed.
+  local dir=${log%/*} secret=/tmp/secret
+  sudo install -m 600 /dev/null "$secret"
+  sudo mkdir -p "$log"
+  refuses_log 'a folder as the log' "$log is not a regular file"
+  sudo rmdir "$log"
+  sudo ln -s "$secret" "$log"
+  refuses_log 'a link as the log' "$log is a symbolic link"
+  sudo rm "$log"
+  sudo rmdir "$dir"
+  sudo ln -s /tmp "$dir"
+  refuses_log 'a link as the log folder' "$dir is a symbolic link"
+  sudo rm "$dir"
+  same 'the file a link pointed at keeps its owner and mode' 'root:root 600' \
+    "$(stat -c '%U:%G %a' "$secret")"
 
   prepare
   check_install 'real hook' hello

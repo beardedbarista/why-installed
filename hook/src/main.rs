@@ -49,6 +49,8 @@ fn record() -> Option<()> {
 
 /// Removes the `written` bytes that the last write to `log` appended, unless
 /// something has been appended after them: that would be another hook's line.
+/// Nothing can be appended between the check and the cut, because apt's own lock
+/// keeps two hooks from running at once.
 fn cut_back(log: &mut File, written: usize) -> Option<()> {
     // Appending leaves the offset at the end of what this write added, wherever
     // the end of the file was by then.
