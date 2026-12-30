@@ -284,7 +284,7 @@ matters of judgement.
 | Rule coverage | `scripts/check-lints.sh` | Both packages opt in to the shared lints; Cargo silently skips one that does not. Also rejects inner `#![allow(...)]` attributes, which Clippy's `allow_attributes` ignores |
 | Single command | `make check` | Runs everything above, plus tests, in Docker |
 | Claude Code | `.claude/settings.json` | A Stop hook runs `make check` before AI work can finish |
-| CI | `.github/workflows/check.yml` | Runs `make check`, the install tests and a scan for known vulnerabilities |
+| CI | `.github/workflows/check.yml` | Runs `make check`, `make plants`, the install tests and a scan for known vulnerabilities, on every push and once a week |
 | Judgement | `CLAUDE.md` in this folder | Scope, naming, what "unknown" means |
 
 **Build errors, not warnings:**

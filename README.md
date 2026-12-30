@@ -1,5 +1,7 @@
 # why-installed
 
+[![check](https://github.com/beardedbarista/why-installed/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/beardedbarista/why-installed/actions/workflows/check.yml)
+
 You know that package you installed eight months ago? Neither do I.
 
 `why-installed` remembers for you. Every time you install something with apt on
@@ -21,12 +23,13 @@ with reasons, so you can set up a new machine without playing detective.
 | Planted bugs that prove each check works | Done |
 | Log line format | Done |
 | Hook that records each install, tested with real installs | Done |
+| Automatic checks on GitHub | Done |
 | Read apt's logs and bash history | Done, not connected to a command yet |
 | SQLite database | Next |
 | `why-installed import` | Planned |
 | `why-installed why` | Planned |
 | `why-installed export` | Planned |
-| Full test from install to a rebuilt machine, and CI | Planned |
+| Full test from install to a rebuilt machine | Planned |
 
 The [design](docs/superpowers/specs/2026-12-29-why-installed-design.md) and the
 [build plan](docs/superpowers/plans/2026-12-29-why-installed.md) explain each part.
@@ -85,8 +88,9 @@ Automatic updates are not recorded, because they have no meaningful folder.
 
 ## Development
 
-Everything runs in Docker, so the checks use the same compiler everywhere. So far
-it has only been run with rootless Docker.
+Everything runs in Docker, so the checks use the same compiler everywhere. They
+have run with both rootless and regular Docker. GitHub runs the first three below on
+every push and once a week, and looks for known vulnerabilities.
 
 | Command | What it does |
 |---|---|
