@@ -204,7 +204,9 @@ fn belongs(line: &HookLine, entry: &Entry) -> bool {
     }
     // Apt may have cut in the middle of a character, or just after a space, and
     // it may end what it cut with one.
-    let start = shown.trim_end_matches([' ', '\u{fffd}']);
+    let start = shown.trim_end_matches(' ');
+    let start = start.strip_suffix('\u{fffd}').unwrap_or(start);
+    let start = start.trim_end_matches(' ');
     logged.len() >= CUT_AT && typed.starts_with(start)
 }
 
@@ -741,6 +743,17 @@ mod tests {
         assert_eq!(
             pair(&format!("{cut} "), typed.as_bytes()),
             some("/home/sam/web")
+        );
+    }
+
+    /// Apt cuts at most one character in half. Trimming every unreadable
+    /// character would leave less of the command than apt logged.
+    #[test]
+    fn ignores_no_more_than_one_half_character_of_a_cut_command() {
+        let logged = format!("apt-get -o A::B={}", "\u{fffd}".repeat(40));
+        assert_eq!(
+            pair(&logged, b"apt-get -o A::B=other install -y curl"),
+            None
         );
     }
 
