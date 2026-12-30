@@ -1,8 +1,9 @@
 # Everything that builds, checks and tests the project. Only Docker is needed.
 ARG UBUNTU=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
-# Builds and checks.
-FROM $UBUNTU AS tools
+# The toolchain alone. `make update` runs here, so that it works when Cargo.lock
+# does not match the manifests, which the next stage cannot be built from.
+FROM $UBUNTU AS toolchain
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gcc jq libc6-dev \
@@ -35,9 +36,13 @@ gid=$(stat -c %g .)
 exec setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"
 SH
 
-# Download the crates now, so that checks and builds need no network. Cargo only
-# needs each target to exist in order to read the manifests.
 WORKDIR /work
+ENV HOME=/tmp
+ENTRYPOINT ["as-owner"]
+
+# Builds and checks. Download the crates now, so that they need no network. Cargo
+# only needs each target to exist in order to read the manifests.
+FROM toolchain AS tools
 COPY Cargo.toml Cargo.lock ./
 COPY hook/Cargo.toml hook/
 COPY cli/Cargo.toml cli/
@@ -46,9 +51,7 @@ RUN mkdir -p hook/src cli/src \
  && cargo fetch --locked \
  && chmod -R a+rwX "$CARGO_HOME"
 
-ENV CARGO_NET_OFFLINE=true \
-    HOME=/tmp
-ENTRYPOINT ["as-owner"]
+ENV CARGO_NET_OFFLINE=true
 
 # A fresh machine for the install tests: an invented user with sudo, in the adm
 # group, and a project folder.

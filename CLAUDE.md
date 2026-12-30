@@ -30,6 +30,12 @@ The only direct outside dependency is `rusqlite`, with default features off and
 no dev-dependencies. Adding one needs the owner's approval and a written reason.
 `dependencies.allow` lists every outside crate at its exact version.
 
+To update one, run `make update CRATE=name`, adding `VERSION=x.y.z` to pick the
+version. For `rusqlite`, whose version is exact, edit it in `cli/Cargo.toml` and
+run `make update`. A new crate or version needs a look at `dependencies.allow`,
+which is edited by hand: `make check` names each line to change. Adding an
+outside crate needs the owner's approval.
+
 ## Source of the stricter rules
 
 The stricter lints, the check that every package opts in to them,

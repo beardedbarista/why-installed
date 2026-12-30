@@ -98,6 +98,7 @@ every push and once a week, and looks for known vulnerabilities.
 | `make plants` | Plants bugs in copies of the project; each must be caught |
 | `make test-install` | Real apt installs in throwaway containers |
 | `make build` | Builds the programs into `dist/` |
+| `make update` | Changes `Cargo.lock`, with a network. Add `CRATE=name` for one crate, and `VERSION=x.y.z` to pick its version |
 
 The hook runs as root, so it uses only Rust's standard library, with no unsafe
 code. The rest of the tool may use one outside package, `rusqlite`.

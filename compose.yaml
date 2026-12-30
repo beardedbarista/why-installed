@@ -1,7 +1,7 @@
 # Run these through `make`. No service gets the Docker socket or privileged mode,
-# and only the install tests get a network. The tools image's entry point runs
-# each command as the owner of the mounted folder, under both rootless and
-# regular Docker.
+# and only the install tests and `update` get a network. The entry point of the
+# tools and toolchain images runs each command as the owner of the mounted folder,
+# under both rootless and regular Docker.
 name: why-installed
 
 x-tools: &tools
@@ -37,6 +37,20 @@ services:
         cargo build --release --locked &&
         install -D -m 755 -t dist
         "$$CARGO_TARGET_DIR/release/hook" "$$CARGO_TARGET_DIR/release/why-installed"
+
+  # Changes Cargo.lock, so it needs the network and the project writable. It
+  # builds nothing.
+  update:
+    build:
+      context: .
+      target: toolchain
+    image: why-installed-update
+    init: true
+    volumes:
+      - .:/work
+    environment:
+      # The image's own Cargo folder is closed to the owner under regular Docker.
+      CARGO_HOME: /tmp/cargo
 
   # One scenario of scripts/test-install.sh per fresh container. Apt needs the
   # network.

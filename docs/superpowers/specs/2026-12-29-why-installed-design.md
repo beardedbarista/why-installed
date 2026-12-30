@@ -342,6 +342,7 @@ used, so everyone and CI get the same compiler.
 | `make plants` | Plants bugs in copies; each must be caught by its check | None |
 | `make test-install` | Real apt installs in fresh Ubuntu containers | Yes, for apt |
 | `make build` | The two finished programs, copied to `dist/` | None |
+| `make update` | Changes `Cargo.lock` after a version change | Yes, for crates.io |
 
 - **Base image:** `ubuntu:24.04` with the Rust toolchain added. The official Rust
   image is Debian-based, and a program built against a newer system library may
@@ -349,7 +350,8 @@ used, so everyone and CI get the same compiler.
 - **Pinning:** base images by digest, Rust by exact version, and crates by
   `Cargo.lock` with `--locked`.
 - **Dependencies** are downloaded while the image is built, which is why checks can
-  run without a network.
+  run without a network. `make update` uses the stage below that one, without the
+  crates, so it works when `Cargo.lock` does not match the manifests.
 - **No Docker socket** is mounted into any container, and none runs privileged.
 - The finished tool itself does **not** run in Docker. It has to see the host's apt.
 
