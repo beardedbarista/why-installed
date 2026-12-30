@@ -1,0 +1,819 @@
+//! The database of installs and notes.
+
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::error::{Cause, Error};
+
+/// The version of the tables below, kept in `PRAGMA user_version`.
+const VERSION: i64 = 1;
+
+/// The tables. In a unique index SQLite treats every `NULL` as different, so
+/// `installs_logged` compares whether a value is known and then the value.
+const SCHEMA: &str = "
+    CREATE TABLE installs (
+        id INTEGER PRIMARY KEY,
+        package TEXT NOT NULL,
+        arch TEXT,
+        version TEXT,
+        time INTEGER,
+        command TEXT,
+        folder TEXT,
+        uid INTEGER,
+        automatic INTEGER CHECK (automatic IN (0, 1)),
+        source TEXT NOT NULL CHECK (source IN ('apt_log', 'shell_history'))
+    ) STRICT;
+    CREATE UNIQUE INDEX installs_logged ON installs (
+        source,
+        package,
+        arch IS NULL, ifnull(arch, ''),
+        time IS NULL, ifnull(time, 0),
+        command IS NULL, ifnull(command, '')
+    ) WHERE source = 'apt_log';
+    CREATE UNIQUE INDEX installs_typed ON installs (package)
+        WHERE source = 'shell_history';
+    CREATE TABLE notes (
+        package TEXT NOT NULL PRIMARY KEY,
+        text TEXT NOT NULL,
+        written INTEGER NOT NULL
+    ) STRICT;
+    PRAGMA user_version = 1;
+";
+
+/// Saves an install from apt's log. One that is already there has its unknown
+/// facts filled in, and its known ones are left alone.
+const SAVE_LOGGED: &str = "
+    INSERT INTO installs
+        (package, arch, version, time, command, folder, uid, automatic, source)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT (
+        source,
+        package,
+        arch IS NULL, ifnull(arch, ''),
+        time IS NULL, ifnull(time, 0),
+        command IS NULL, ifnull(command, '')
+    ) WHERE source = 'apt_log'
+    DO UPDATE SET
+        version = coalesce(version, excluded.version),
+        folder = coalesce(folder, excluded.folder),
+        uid = coalesce(uid, excluded.uid),
+        automatic = coalesce(automatic, excluded.automatic)
+";
+
+/// Saves an install from shell history, of which there is one per package. The
+/// same command and time fill in unknown facts. Any other replaces every fact,
+/// so that those of two commands never mix. In `SET`, a bare column is the old
+/// value.
+const SAVE_TYPED: &str = "
+    INSERT INTO installs
+        (package, arch, version, time, command, folder, uid, automatic, source)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT (package) WHERE source = 'shell_history'
+    DO UPDATE SET (arch, version, time, command, folder, uid, automatic) = (
+        SELECT
+            iif(same, coalesce(arch, excluded.arch), excluded.arch),
+            iif(same, coalesce(version, excluded.version), excluded.version),
+            excluded.time,
+            excluded.command,
+            iif(same, coalesce(folder, excluded.folder), excluded.folder),
+            iif(same, coalesce(uid, excluded.uid), excluded.uid),
+            iif(same, coalesce(automatic, excluded.automatic), excluded.automatic)
+        FROM (SELECT command IS excluded.command AND time IS excluded.time AS same)
+    )
+";
+
+/// Where an install was learned from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source {
+    AptLog,
+    ShellHistory,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::AptLog => "apt_log",
+            Source::ShellHistory => "shell_history",
+        }
+    }
+}
+
+impl FromSql for Source {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let name = value.as_str()?;
+        [Source::AptLog, Source::ShellHistory]
+            .into_iter()
+            .find(|source| source.name() == name)
+            .ok_or(FromSqlError::InvalidType)
+    }
+}
+
+/// One time a package was installed. `None` is a fact nobody recorded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Install {
+    pub package: String,
+    pub arch: Option<String>,
+    pub version: Option<String>,
+    /// Seconds since 1970.
+    pub time: Option<i64>,
+    pub command: Option<String>,
+    pub folder: Option<String>,
+    pub uid: Option<u32>,
+    /// Installed because another package needed it.
+    pub automatic: Option<bool>,
+    pub source: Source,
+}
+
+/// The open database.
+pub struct Store {
+    connection: Connection,
+    path: PathBuf,
+}
+
+impl Store {
+    /// Opens the database, creating it and its folder if need be. Folders
+    /// created here are for this user alone.
+    ///
+    /// # Errors
+    ///
+    /// If the folder or database cannot be used, or a newer version wrote it.
+    pub fn open(path: &Path) -> Result<Store, Error> {
+        if let Some(folder) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)
+                .map_err(|cause| Error::File {
+                    path: folder.to_path_buf(),
+                    cause: cause.into(),
+                })?;
+        }
+        let connection = connect(path).map_err(|cause| Error::Database {
+            path: path.to_path_buf(),
+            cause,
+        })?;
+        Ok(Store {
+            connection,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn failed(&self, cause: impl Into<Cause>) -> Error {
+        Error::Database {
+            path: self.path.clone(),
+            cause: cause.into(),
+        }
+    }
+
+    /// Turns local time, as `2026-03-14 10:20:30`, into seconds since 1970.
+    /// `None` if it is not a time of that shape, or the clocks skipped it.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn to_epoch(&self, local: &str) -> Result<Option<i64>, Error> {
+        // SQLite reads far more than this shape: `now`, a bare number, and
+        // 30 February. None of those come back as they went in.
+        self.connection
+            .query_row(
+                "SELECT iif(
+                     datetime(unixepoch(?1, 'utc'), 'unixepoch', 'localtime') = ?1,
+                     unixepoch(?1, 'utc'),
+                     NULL
+                 )",
+                [local],
+                |row| row.get(0),
+            )
+            .map_err(|cause| self.failed(cause))
+    }
+
+    /// Turns seconds since 1970 into local time, as `2026-03-14 10:20`.
+    ///
+    /// # Errors
+    ///
+    /// If SQLite cannot represent the time, or the database fails.
+    pub fn to_local(&self, epoch: i64) -> Result<String, Error> {
+        let local: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime')",
+                [epoch],
+                |row| row.get(0),
+            )
+            .map_err(|cause| self.failed(cause))?;
+        local.ok_or_else(|| self.failed(format!("{epoch} seconds since 1970 is not a date")))
+    }
+
+    /// Saves installs, all or none of them, and returns how many are new.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn save(&mut self, installs: &[Install]) -> Result<usize, Error> {
+        save(&mut self.connection, installs).map_err(|cause| self.failed(cause))
+    }
+
+    /// Every install of one package: the latest first and undated ones last. Of
+    /// those with the same time, the one saved last comes first.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn history(&self, package: &str) -> Result<Vec<Install>, Error> {
+        self.installs(
+            "SELECT * FROM installs WHERE package = ?1
+             ORDER BY time IS NULL, time DESC, id DESC",
+            [package],
+        )
+    }
+
+    /// Every install: the oldest first and undated ones last. Of those with the
+    /// same time, the one saved first comes first.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn diary(&self) -> Result<Vec<Install>, Error> {
+        self.installs("SELECT * FROM installs ORDER BY time IS NULL, time, id", [])
+    }
+
+    fn installs(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Install>, Error> {
+        self.connection
+            .prepare(sql)
+            .and_then(|mut statement| statement.query_map(values, install)?.collect())
+            .map_err(|cause| self.failed(cause))
+    }
+
+    /// The note on a package, if one was written.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn note(&self, package: &str) -> Result<Option<String>, Error> {
+        self.connection
+            .query_row(
+                "SELECT text FROM notes WHERE package = ?1",
+                [package],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|cause| self.failed(cause))
+    }
+
+    /// Writes the note on a package, replacing any other.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn set_note(&mut self, package: &str, text: &str) -> Result<(), Error> {
+        // One statement is its own transaction, and takes the write lock at once.
+        self.connection
+            .execute(
+                "INSERT INTO notes (package, text, written) VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT (package)
+                 DO UPDATE SET text = excluded.text, written = excluded.written",
+                [package, text],
+            )
+            .map(drop)
+            .map_err(|cause| self.failed(cause))
+    }
+}
+
+/// A transaction that takes the write lock at once, so that a second writer
+/// waits for it. One that reads first and locks later fails instead.
+fn write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    connection.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
+fn version(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Opens the database and makes sure it has the tables.
+fn connect(path: &Path) -> Result<Connection, Cause> {
+    let mut connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let mut found = version(&connection)?;
+    if found == 0 {
+        let transaction = write(&mut connection)?;
+        // Another process may have made the tables while this one waited.
+        found = version(&transaction)?;
+        if found == 0 {
+            transaction.execute_batch(SCHEMA)?;
+            transaction.commit()?;
+            found = VERSION;
+        }
+    }
+    if found != VERSION {
+        return Err(format!(
+            "it was written by a newer why-installed (database version {found}, \
+             this one knows {VERSION}); update why-installed"
+        )
+        .into());
+    }
+    Ok(connection)
+}
+
+fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<usize> {
+    const COUNT: &str = "SELECT count(*) FROM installs";
+    let transaction = write(connection)?;
+    let before: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
+    for install in installs {
+        let sql = match install.source {
+            Source::AptLog => SAVE_LOGGED,
+            Source::ShellHistory => SAVE_TYPED,
+        };
+        transaction.execute(
+            sql,
+            params![
+                install.package,
+                install.arch,
+                install.version,
+                install.time,
+                install.command,
+                install.folder,
+                install.uid,
+                install.automatic,
+                install.source.name(),
+            ],
+        )?;
+    }
+    let after: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
+    transaction.commit()?;
+    // Rows are only ever added here, so this cannot go below zero.
+    usize::try_from(after.saturating_sub(before))
+        .map_err(|cause| rusqlite::Error::ToSqlConversionFailure(cause.into()))
+}
+
+fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
+    Ok(Install {
+        package: row.get("package")?,
+        arch: row.get("arch")?,
+        version: row.get("version")?,
+        time: row.get("time")?,
+        command: row.get("command")?,
+        folder: row.get("folder")?,
+        uid: row.get("uid")?,
+        automatic: row.get("automatic")?,
+        source: row.get("source")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rusqlite::Connection;
+
+    use super::{Install, Source, Store};
+
+    /// A folder of its own for one test, removed afterwards.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Scratch {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "why-installed-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn database(&self) -> PathBuf {
+            self.0.join("data/why.db")
+        }
+
+        fn store(&self) -> Store {
+            Store::open(&self.database()).unwrap()
+        }
+
+        /// A second connection that goes around [`Store`].
+        fn direct(&self) -> Connection {
+            Connection::open(self.database()).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    /// An install of which only the package and source are known.
+    fn bare(package: &str, source: Source) -> Install {
+        Install {
+            package: package.to_string(),
+            arch: None,
+            version: None,
+            time: None,
+            command: None,
+            folder: None,
+            uid: None,
+            automatic: None,
+            source,
+        }
+    }
+
+    fn logged() -> Install {
+        Install {
+            arch: Some("amd64".to_string()),
+            version: Some("1.0-1".to_string()),
+            time: Some(1_000),
+            command: Some("apt install ripgrep".to_string()),
+            ..bare("ripgrep", Source::AptLog)
+        }
+    }
+
+    fn typed(command: &str, time: i64) -> Install {
+        Install {
+            command: Some(command.to_string()),
+            time: Some(time),
+            ..bare("ripgrep", Source::ShellHistory)
+        }
+    }
+
+    /// The facts that are not part of what makes an install the same one.
+    fn with_details(install: Install, folder: &str, uid: u32, automatic: bool) -> Install {
+        Install {
+            version: Some(format!("version of {folder}")),
+            folder: Some(folder.to_string()),
+            uid: Some(uid),
+            automatic: Some(automatic),
+            ..install
+        }
+    }
+
+    #[test]
+    fn saving_twice_adds_nothing() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let installs = [logged(), bare("jq", Source::AptLog)];
+        assert_eq!(store.save(&installs).unwrap(), 2);
+        assert_eq!(store.save(&installs).unwrap(), 0);
+        assert_eq!(store.diary().unwrap(), installs);
+    }
+
+    #[test]
+    fn fills_in_a_folder_later() {
+        for install in [logged(), typed("apt install ripgrep", 1_000)] {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            let unfilled = Install {
+                version: None,
+                ..install
+            };
+            let filled = with_details(unfilled.clone(), "/home/sam/web", 1000, false);
+            let other = with_details(unfilled.clone(), "/tmp", 0, true);
+
+            assert_eq!(store.save(std::slice::from_ref(&unfilled)).unwrap(), 1);
+            assert_eq!(store.save(std::slice::from_ref(&filled)).unwrap(), 0);
+            assert_eq!(
+                store.history("ripgrep").unwrap(),
+                std::slice::from_ref(&filled)
+            );
+            // Neither an unknown fact nor a different one changes a known one.
+            assert_eq!(store.save(&[unfilled, other]).unwrap(), 0);
+            assert_eq!(store.history("ripgrep").unwrap(), [filled]);
+        }
+    }
+
+    #[test]
+    fn keeps_unknowns() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        for source in [Source::AptLog, Source::ShellHistory] {
+            assert_eq!(store.save(&[bare("jq", source)]).unwrap(), 1);
+            assert_eq!(store.save(&[bare("jq", source)]).unwrap(), 0);
+        }
+        assert_eq!(
+            store.diary().unwrap(),
+            [bare("jq", Source::AptLog), bare("jq", Source::ShellHistory)]
+        );
+    }
+
+    #[test]
+    fn keeps_every_fact() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let install = with_details(logged(), "/home/sam/web", u32::MAX, true);
+        store.save(std::slice::from_ref(&install)).unwrap();
+        assert_eq!(store.history("ripgrep").unwrap(), [install]);
+    }
+
+    /// Turns one install into another.
+    type Change = fn(&mut Install);
+
+    #[test]
+    fn a_different_install_is_another_row() {
+        let changes: [(&str, Change); 9] = [
+            ("package", |i| i.package = "jq".to_string()),
+            ("arch", |i| i.arch = Some("i386".to_string())),
+            ("unknown arch", |i| i.arch = None),
+            ("empty arch", |i| i.arch = Some(String::new())),
+            ("time", |i| i.time = Some(2_000)),
+            ("unknown time", |i| i.time = None),
+            ("time zero", |i| i.time = Some(0)),
+            ("unknown command", |i| i.command = None),
+            ("empty command", |i| i.command = Some(String::new())),
+        ];
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        assert_eq!(store.save(&[logged()]).unwrap(), 1);
+        for (name, change) in changes {
+            let mut install = logged();
+            change(&mut install);
+            assert_eq!(store.save(&[install]).unwrap(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_source() {
+        let scratch = Scratch::new();
+        scratch.store();
+        let direct = scratch.direct();
+        let insert = "INSERT INTO installs (package, source) VALUES ('jq', ?1)";
+        direct.execute(insert, ["apt_log"]).unwrap();
+        let error = direct.execute(insert, ["guess"]).unwrap_err();
+        assert!(error.to_string().contains("CHECK"), "{error}");
+    }
+
+    #[test]
+    fn replaces_shell_history_rows() {
+        let first = || with_details(typed("apt install ripgrep", 1_000), "/tmp", 1000, false);
+        let cases = [
+            ("command", typed("apt install ripgrep jq", 1_000)),
+            ("time", typed("apt install ripgrep", 2_000)),
+            (
+                "older and undated",
+                Install {
+                    time: None,
+                    ..typed("apt install ripgrep", 0)
+                },
+            ),
+        ];
+        for (name, second) in cases {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            assert_eq!(store.save(&[first()]).unwrap(), 1);
+            assert_eq!(
+                store.save(std::slice::from_ref(&second)).unwrap(),
+                0,
+                "{name}"
+            );
+            // Nothing of the first command is left.
+            assert_eq!(store.history("ripgrep").unwrap(), [second], "{name}");
+        }
+    }
+
+    #[test]
+    fn reinstall_keeps_the_note() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        assert_eq!(store.note("ripgrep").unwrap(), None);
+        store
+            .set_note("ripgrep", "for searching the web app")
+            .unwrap();
+        let later = || Install {
+            time: Some(2_000),
+            ..logged()
+        };
+        assert_eq!(store.save(&[later()]).unwrap(), 1);
+        assert_eq!(store.save(&[logged()]).unwrap(), 1);
+        assert_eq!(store.history("ripgrep").unwrap(), [later(), logged()]);
+        assert_eq!(
+            store.note("ripgrep").unwrap().as_deref(),
+            Some("for searching the web app")
+        );
+        assert_eq!(store.note("jq").unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_note_replaces_the_old_one() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        store.set_note("jq", "first").unwrap();
+        store
+            .set_note("jq", "it's \"quoted\"; DROP TABLE notes")
+            .unwrap();
+        drop(store);
+        assert_eq!(
+            scratch.store().note("jq").unwrap().as_deref(),
+            Some("it's \"quoted\"; DROP TABLE notes")
+        );
+    }
+
+    #[test]
+    fn keeps_a_fixed_order() {
+        let at = |command: &str, time: Option<i64>| Install {
+            command: Some(command.to_string()),
+            time,
+            ..logged()
+        };
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        store
+            .save(&[
+                at("undated 1", None),
+                at("late 1", Some(2_000)),
+                at("early", Some(1_000)),
+                at("undated 2", None),
+                at("late 2", Some(2_000)),
+            ])
+            .unwrap();
+        let commands = |installs: Vec<Install>| -> Vec<String> {
+            installs.into_iter().filter_map(|i| i.command).collect()
+        };
+        assert_eq!(
+            commands(store.history("ripgrep").unwrap()),
+            ["late 2", "late 1", "early", "undated 2", "undated 1"]
+        );
+        assert_eq!(
+            commands(store.diary().unwrap()),
+            ["early", "late 1", "late 2", "undated 1", "undated 2"]
+        );
+    }
+
+    #[test]
+    fn a_failed_save_leaves_nothing_behind() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        scratch
+            .direct()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON installs WHEN new.package = 'bad'
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+            )
+            .unwrap();
+        let error = store
+            .save(&[logged(), bare("bad", Source::AptLog)])
+            .unwrap_err();
+        assert!(error.to_string().contains("refused by the test"), "{error}");
+        assert!(error.to_string().contains("why.db"), "{error}");
+        assert_eq!(store.diary().unwrap(), []);
+    }
+
+    #[test]
+    fn second_writer_waits() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let other = scratch.direct();
+        let (locked, wait_for_lock) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                thread::sleep(Duration::from_millis(200));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            wait_for_lock.recv().unwrap();
+            let start = Instant::now();
+            assert_eq!(store.save(&[logged()]).unwrap(), 1);
+            assert!(start.elapsed() >= Duration::from_millis(150));
+        });
+    }
+
+    #[test]
+    fn opens_a_new_database_twice_at_once() {
+        let scratch = Scratch::new();
+        let path = scratch.database();
+        fs::create_dir(scratch.0.join("data")).unwrap();
+        // While this lock is held, both see a new database and then wait.
+        let other = scratch.direct();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ready = Barrier::new(3);
+        thread::scope(|scope| {
+            let open = || {
+                ready.wait();
+                Store::open(&path).map(drop)
+            };
+            let first = scope.spawn(open);
+            let second = scope.spawn(open);
+            ready.wait();
+            thread::sleep(Duration::from_millis(200));
+            other.execute_batch("ROLLBACK").unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn refuses_a_newer_database() {
+        let scratch = Scratch::new();
+        scratch.store();
+        scratch
+            .direct()
+            .execute_batch("PRAGMA user_version = 2")
+            .unwrap();
+        let before = fs::read(scratch.database()).unwrap();
+        let error = Store::open(&scratch.database()).err().unwrap().to_string();
+        assert!(error.contains("why.db"), "{error}");
+        assert!(error.contains("newer why-installed"), "{error}");
+        assert_eq!(fs::read(scratch.database()).unwrap(), before);
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn creates_private_folders_only() {
+        let scratch = Scratch::new();
+        let existing = scratch.0.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        Store::open(&existing.join("new/newer/why.db")).unwrap();
+        assert_eq!(mode(&existing), 0o755);
+        assert_eq!(mode(&existing.join("new")), 0o700);
+        assert_eq!(mode(&existing.join("new/newer")), 0o700);
+    }
+
+    #[test]
+    fn names_the_folder_it_cannot_create() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("file");
+        fs::write(&file, "").unwrap();
+        let error = Store::open(&file.join("why.db")).err().unwrap().to_string();
+        assert!(error.starts_with("cannot use "), "{error}");
+        assert!(error.contains(&file.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_time() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        for text in [
+            "nonsense",
+            "",
+            "now",
+            "2460000",
+            "2026-02-30 10:20:30",
+            "2026-03-14 24:00:00",
+            "2026-03-14",
+            "2026-03-14 10:20",
+            "2026-03-14T10:20:30",
+            "2026-03-14  10:20:30",
+            "2026-03-14 10:20:30 ",
+            "2026-03-14 10:20:30Z",
+            "2026-03-14 10:20:30.5",
+        ] {
+            assert_eq!(store.to_epoch(text).unwrap(), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_to_invent_a_local_time() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        for epoch in [i64::MIN, i64::MAX] {
+            let error = store.to_local(epoch).unwrap_err().to_string();
+            assert!(error.contains(&epoch.to_string()), "{error}");
+        }
+    }
+
+    /// The time zone cannot be changed inside a test, so the test runs itself
+    /// again with `TZ` set. The rules are New York's, spelled out because the
+    /// image has no time zone files.
+    #[test]
+    fn converts_local_time() {
+        const CHILD: &str = "WHY_INSTALLED_TEST_IN_NEW_YORK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::tests::converts_local_time"])
+                .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{printed}");
+            assert!(printed.contains("1 passed"), "{printed}");
+            return;
+        }
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        for (text, epoch, shown) in [
+            ("2026-03-14 10:20:30", 1_773_498_030, "2026-03-14 10:20"),
+            ("2026-01-14 10:20:30", 1_768_404_030, "2026-01-14 10:20"),
+        ] {
+            assert_eq!(store.to_epoch(text).unwrap(), Some(epoch));
+            assert_eq!(store.to_local(epoch).unwrap(), shown);
+        }
+        assert_eq!(store.to_epoch("nonsense").unwrap(), None);
+        // The clocks skip this hour.
+        assert_eq!(store.to_epoch("2026-03-08 02:30:00").unwrap(), None);
+    }
+}
