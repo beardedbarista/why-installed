@@ -25,8 +25,8 @@ with reasons, so you can set up a new machine without playing detective.
 | Hook that records each install, tested with real installs | Done |
 | Automatic checks on GitHub | Done |
 | Read apt's logs and bash history | Done, not connected to a command yet |
-| SQLite database | Next |
-| `why-installed import` | Planned |
+| SQLite database | Done, not connected to a command yet |
+| `why-installed import` | Next |
 | `why-installed why` | Planned |
 | `why-installed export` | Planned |
 | Full test from install to a rebuilt machine | Planned |

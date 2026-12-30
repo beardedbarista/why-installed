@@ -266,7 +266,7 @@ pub struct Install { pub package: String, pub arch: Option<String>, pub version:
     pub time: Option<i64>, pub command: Option<String>, pub folder: Option<String>,
     pub uid: Option<u32>, pub automatic: Option<bool>, pub source: Source }
 impl Store {
-    pub fn open(path: &Path) -> Result<Store, Error>;                  // creates the folder as 0700
+    pub fn open(path: &Path) -> Result<Store, Error>;                  // creates the folder as 0700, the file as 0600
     pub fn to_epoch(&self, local: &str) -> Result<Option<i64>, Error>;
     pub fn to_local(&self, epoch: i64) -> Result<String, Error>;       // "2026-03-14 10:20"
     pub fn save(&mut self, installs: &[Install]) -> Result<usize, Error>; // number of new rows
@@ -279,7 +279,7 @@ impl Store {
 
   `Error` has variants for database, file, command and usage failures. Each names the file or command involved and keeps its cause.
 
-- [ ] **Step 1: Write failing tests:**
+- [x] **Step 1: Write failing tests:**
   - `saving_twice_adds_nothing`: the second `save` returns `0`.
   - `fills_in_a_folder_later`: saving the same install again with a folder fills the unknown one; saving again without it keeps it.
   - `keeps_unknowns`: every optional field reads back as `None`.
@@ -288,10 +288,10 @@ impl Store {
   - `reinstall_keeps_the_note`: two dated installs give the later one first, and the note is unchanged.
   - `converts_local_time`: with `TZ=America/New_York`, `2026-03-14 10:20:30` gives `1773498030` and back; `nonsense` gives `None`.
   - `second_writer_waits`: with a write held for 200 ms by another connection, `save` succeeds.
-- [ ] **Step 2: Run** `make check`. Expected: fails because `Store` does not exist.
-- [ ] **Step 3: Implement.** Use `STRICT` tables, a `CHECK` on source, a unique index on source, package, architecture, time and command that treats `NULL` as equal, one transaction per `save`, and a 5-second busy timeout. Let SQLite convert times. Record a schema version with `PRAGMA user_version = 1`, and refuse a newer one.
-- [ ] **Step 4: Run** `make check`. Expected: pass.
-- [ ] **Step 5: Commit** `Store installs and notes in SQLite`.
+- [x] **Step 2: Run** `make check`. Expected: fails because `Store` does not exist.
+- [x] **Step 3: Implement.** Use `STRICT` tables, a `CHECK` on source, a unique index on source, package, architecture, time and command that treats `NULL` as equal, one transaction per `save`, and a 5-second busy timeout. Let SQLite convert times. Record a schema version with `PRAGMA user_version = 1`, and refuse a newer one. Refuse a database that has no version but has tables: it is another program's.
+- [x] **Step 4: Run** `make check`. Expected: pass.
+- [x] **Step 5: Commit** `Store installs and notes in SQLite`.
 
 ---
 

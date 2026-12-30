@@ -206,7 +206,7 @@ only when the owner runs `import` **(call)**.
 ## 8. Stored data
 
 SQLite at `$XDG_DATA_HOME/why-installed/why.db`, or under `~/.local/share` if
-that is not set. The folder is private to the user. The tool refuses to run as
+that is not set. The folder and file are private to the user. The tool refuses to run as
 root, so it cannot create a second database by accident **(call)**.
 
 - **installs:** package, architecture, version, time, command, folder, user,
