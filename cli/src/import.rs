@@ -32,8 +32,18 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
-/// The oldest hook line, in seconds before apt's entry, that can be its own.
-const MAX_AGE: i64 = 3600;
+/// The longest a hook line's clock can be before apt's entry, in seconds, and
+/// be its own. Summer time moves clocks by 30 minutes at the least, so a gap
+/// under that cannot hide such a step.
+const MAX_AGE: i64 = 1_799;
+
+/// The offsets from UTC that clocks can have, in seconds: -12 to +14 hours.
+const WESTMOST: i64 = -43_200;
+const EASTMOST: i64 = 50_400;
+
+/// How much later than apt's entry its own line can seem, after the clocks went
+/// back between the two.
+const STEP_BACK: i64 = 3_600;
 
 /// How long a command in apt's log must be to have perhaps been cut short.
 const CUT_AT: usize = 100;
@@ -41,9 +51,10 @@ const CUT_AT: usize = 100;
 /// One entry's time, read in two ways.
 #[derive(Debug, Clone, Copy)]
 pub struct Clocks {
-    /// Apt's text read as if it were UTC.
+    /// Apt's text read as if it were UTC, to compare with the hook's clock.
     pub wall: Option<i64>,
-    /// Apt's text read in the computer's zone.
+    /// Apt's text read in the computer's zone, which is assumed if nothing
+    /// better is known.
     pub local: Option<i64>,
 }
 
@@ -51,73 +62,129 @@ pub struct Clocks {
 #[derive(Debug, PartialEq)]
 pub struct Matched {
     pub folder: Option<String>,
-    /// When it was installed: exact if a line with an offset matched, and
-    /// otherwise apt's text read in the computer's zone.
+    /// When it was installed: exact if a line matched, and otherwise apt's text
+    /// read in the computer's zone.
     pub time: Option<i64>,
     /// The offset from UTC that made `time` exact, if a line gave one.
     pub utc_offset: Option<i32>,
 }
 
+/// The line that an entry takes as its own.
+#[derive(Clone, Copy)]
+struct Taken<'a> {
+    /// Its place in the log.
+    number: usize,
+    line: &'a HookLine,
+    offset: i32,
+}
+
 /// What the hook's log tells about each entry, in the order of the entries. A
 /// hook line is used for one entry at most, and the earlier entry comes first.
+///
+/// An unknown folder is better than a wrong one, so an entry gets nothing when
+/// its line is in doubt.
 #[must_use]
 pub fn match_folders(entries: &[(Clocks, Entry)], hooks: &[HookLine]) -> Vec<Matched> {
+    // Every line is taken first: the doubts depend on which ones are left.
     let mut oldest_first: Vec<usize> = (0..entries.len()).collect();
     oldest_first.sort_by_key(|&index| entries.get(index).map(|(clocks, _)| clocks.wall));
     let mut used = BTreeSet::new();
-    let mut matched: Vec<Matched> = entries
-        .iter()
-        .map(|(clocks, _)| Matched {
-            folder: None,
-            time: clocks.local,
-            utc_offset: None,
-        })
-        .collect();
+    let mut taken = vec![None; entries.len()];
     for index in oldest_first {
-        let (Some((clocks, entry)), Some(found)) = (entries.get(index), matched.get_mut(index))
-        else {
+        let (Some((clocks, entry)), Some(own)) = (entries.get(index), taken.get_mut(index)) else {
             continue;
         };
-        // Only the latest line can be this run's: apt runs one install at a
-        // time, so an older one belongs to another run. Of two equally old
-        // ones, the one written last is taken.
-        let latest = hooks
-            .iter()
-            .enumerate()
-            .filter_map(|(number, line)| Some((age(*clocks, line)?, number, line)))
-            .filter(|&(age, ..)| age >= 0)
-            .rev()
-            .min_by_key(|&(age, ..)| age);
-        let Some((age, number, line)) = latest else {
-            continue;
-        };
-        if age > MAX_AGE || !belongs(line, entry) || !used.insert(number) {
-            continue;
-        }
-        if !line.folder.is_empty() {
-            found.folder = Some(String::from_utf8_lossy(&line.folder).into_owned());
-        }
-        if let (Some(wall), Some(offset)) = (clocks.wall, line.offset)
-            && let Some(exact) = wall.checked_sub(i64::from(offset))
-        {
-            found.time = Some(exact);
-            found.utc_offset = Some(offset);
-        }
+        *own = clocks
+            .wall
+            .and_then(|wall| latest(wall, entry, hooks))
+            .filter(|found| used.insert(found.number));
     }
-    matched
+    entries
+        .iter()
+        .zip(taken)
+        .map(|((clocks, entry), own)| {
+            let sure = own.zip(clocks.wall).filter(|&(own, wall)| {
+                !may_be_unzoned(wall, entry, hooks)
+                    && !may_look_later(wall, entry, own, hooks, &used)
+            });
+            let Some((own, wall)) = sure else {
+                return Matched {
+                    folder: None,
+                    time: clocks.local,
+                    utc_offset: None,
+                };
+            };
+            Matched {
+                folder: (!own.line.folder.is_empty())
+                    .then(|| String::from_utf8_lossy(&own.line.folder).into_owned()),
+                time: Some(wall.saturating_sub(i64::from(own.offset))),
+                utc_offset: Some(own.offset),
+            }
+        })
+        .collect()
 }
 
-/// The seconds from a hook line to apt's entry. A line with an offset says what
-/// the clock showed where it was written, which is compared with what apt wrote.
-/// Without one, the entry's time is taken in the computer's zone.
-fn age(clocks: Clocks, line: &HookLine) -> Option<i64> {
-    match line.offset {
-        Some(offset) => {
+/// The entry's own line, going by the clock: the latest one before it, if that
+/// one is near enough and has its user and command. An older one belongs to
+/// another run, since apt runs one install at a time. A line without an offset
+/// does not say what its clock showed, so it is never taken.
+fn latest<'a>(wall: i64, entry: &Entry, hooks: &'a [HookLine]) -> Option<Taken<'a>> {
+    // Of two that are equally near, the one written last is taken.
+    let (age, found) = hooks
+        .iter()
+        .enumerate()
+        .filter_map(|(number, line)| {
+            let offset = line.offset?;
             let shown = line.time.saturating_add(i64::from(offset));
-            clocks.wall.map(|wall| wall.saturating_sub(shown))
-        }
-        None => clocks.local.map(|local| local.saturating_sub(line.time)),
-    }
+            let found = Taken {
+                number,
+                line,
+                offset,
+            };
+            Some((wall.saturating_sub(shown), found))
+        })
+        .filter(|&(age, _)| age >= 0)
+        .rev()
+        .min_by_key(|&(age, _)| age)?;
+    // If it is the entry's own, apt started then. A line written after it and
+    // before that is of a later run, whatever it says about its clock.
+    let started = wall.saturating_sub(i64::from(found.offset));
+    let overtaken = hooks.iter().enumerate().any(|(number, line)| {
+        (line.time, number) > (found.line.time, found.number) && line.time <= started
+    });
+    (age <= MAX_AGE && belongs(found.line, entry) && !overtaken).then_some(found)
+}
+
+/// Whether a line without an offset could be the entry's own, made under some
+/// offset that clocks can have.
+fn may_be_unzoned(wall: i64, entry: &Entry, hooks: &[HookLine]) -> bool {
+    let apart = WESTMOST..=EASTMOST.saturating_add(MAX_AGE);
+    hooks.iter().any(|line| {
+        line.offset.is_none()
+            && apart.contains(&wall.saturating_sub(line.time))
+            && belongs(line, entry)
+    })
+}
+
+/// Whether a line written after the one taken, and left over, could be the
+/// entry's own, seeming later than the entry because the clocks went back.
+fn may_look_later(
+    wall: i64,
+    entry: &Entry,
+    own: Taken<'_>,
+    hooks: &[HookLine],
+    used: &BTreeSet<usize>,
+) -> bool {
+    hooks.iter().enumerate().any(|(number, line)| {
+        let Some(offset) = line.offset else {
+            return false;
+        };
+        let shown = line.time.saturating_add(i64::from(offset));
+        (line.time, number) > (own.line.time, own.number)
+            && (1..=STEP_BACK).contains(&shown.saturating_sub(wall))
+            && !used.contains(&number)
+            && belongs(line, entry)
+    })
 }
 
 /// Whether the hook line has the user and the command of the entry.
@@ -134,8 +201,10 @@ fn belongs(line: &HookLine, entry: &Entry) -> bool {
     if typed == shown {
         return true;
     }
-    // Apt may have cut in the middle of a character.
+    // Apt may have cut in the middle of a character, or just after a space, and
+    // it may end what it cut with one.
     let start = shown.strip_suffix('\u{fffd}').unwrap_or(&shown);
+    let start = start.trim_end_matches(' ');
     logged.len() >= CUT_AT && typed.starts_with(start)
 }
 
@@ -380,13 +449,23 @@ mod tests {
         (clocks(time), entry(Some(1000), Some("apt install jq")))
     }
 
+    /// A line made in UTC.
     fn hook(time: i64, folder: &str) -> HookLine {
         HookLine {
             time,
-            offset: None,
+            offset: Some(0),
             uid: 1000,
             folder: folder.as_bytes().to_vec(),
             command: b"apt install jq".to_vec(),
+        }
+    }
+
+    /// A line that does not say what the clock showed: version 1, or `date`
+    /// failed.
+    fn unzoned(time: i64, folder: &str) -> HookLine {
+        HookLine {
+            offset: None,
+            ..hook(time, folder)
         }
     }
 
@@ -471,9 +550,90 @@ mod tests {
         assert_eq!(folders(&[at(205)], &hooks), [None]);
 
         let hooks = [hook(200, "/home/sam/web")];
-        assert_eq!(folders(&[at(3_800)], &hooks), [some("/home/sam/web")]);
-        assert_eq!(folders(&[at(3_801)], &hooks), [None]);
+        assert_eq!(folders(&[at(1_999)], &hooks), [some("/home/sam/web")]);
+        assert_eq!(folders(&[at(2_000)], &hooks), [None]);
         assert_eq!(folders(&[at(i64::MAX)], &[hook(i64::MIN, "/a")]), [None]);
+    }
+
+    /// The log is only appended to, so of two lines of one second, the one
+    /// written last is the later run's.
+    #[test]
+    fn of_two_lines_of_one_second_takes_the_one_written_last() {
+        let install = || hook(200, "/home/sam/web");
+        let upgrade = || HookLine {
+            command: b"apt upgrade".to_vec(),
+            ..install()
+        };
+        assert_eq!(folders(&[at(205)], &[install(), upgrade()]), [None]);
+        assert_eq!(
+            folders(&[at(205)], &[upgrade(), install()]),
+            [some("/home/sam/web")]
+        );
+    }
+
+    #[test]
+    fn never_goes_back_from_a_line_that_is_used() {
+        let hooks = [hook(100, "/home/sam/old"), hook(200, "/home/sam/web")];
+        assert_eq!(
+            folders(&[at(205), at(206)], &hooks),
+            [some("/home/sam/web"), None]
+        );
+    }
+
+    /// The computer moved two hours east between two installs and the first
+    /// import. Both have their own line, without an offset.
+    #[test]
+    fn a_move_east_gives_no_install_the_folder_of_another_run() {
+        let made_at = |time: i64| {
+            let clocks = Clocks {
+                wall: Some(time),
+                local: time.checked_sub(7_200),
+            };
+            (clocks, entry(Some(1000), Some("apt install jq")))
+        };
+        let hooks = [
+            unzoned(100_000, "/home/sam/a"),
+            unzoned(109_000, "/home/sam/b"),
+        ];
+        let found = folders(&[made_at(100_000), made_at(109_000)], &hooks);
+        assert_ne!(found[1], some("/home/sam/a"));
+    }
+
+    /// Lord Howe's clocks go forward 30 minutes, here between the hook and
+    /// apt's entry.
+    #[test]
+    fn a_half_hour_forward_between_hook_and_entry_gives_no_exact_time() {
+        let installed = 1_791_041_400;
+        let entries = [(
+            Clocks {
+                wall: Some(installed + 39_600),
+                local: Some(installed),
+            },
+            entry(Some(1000), Some("apt install jq")),
+        )];
+        let line = hook_in(installed - 1, 37_800, "/home/sam/web");
+        let found = match_folders(&entries, &[line]).remove(0);
+        assert_eq!(found.folder, None);
+        assert_eq!(found.time, Some(installed));
+    }
+
+    /// New York's clocks go back between the hook and apt's entry, so the own
+    /// line looks later than the entry.
+    #[test]
+    fn a_step_back_between_hook_and_entry_takes_no_older_line() {
+        let installed = 1_793_512_800;
+        let entries = [(
+            Clocks {
+                wall: Some(installed - 18_000),
+                local: Some(installed),
+            },
+            entry(Some(1000), Some("apt install jq")),
+        )];
+        let hooks = [
+            hook_in(installed - 5_400, -14_400, "/home/sam/a"),
+            hook_in(installed - 1, -14_400, "/home/sam/b"),
+        ];
+        assert_eq!(folders(&entries, &hooks), [None]);
     }
 
     #[test]
@@ -532,6 +692,20 @@ mod tests {
         assert_eq!(pair(&long, cut(150).as_bytes()), None);
     }
 
+    /// Apt 2.8 leaves a space at the end when it cuts in an argument that is
+    /// not the last one.
+    #[test]
+    fn accepts_a_command_that_apt_cut_and_ended_with_a_space() {
+        let typed = format!("apt-get -o A::B={} install -y jq", "x".repeat(500));
+        let logged = format!("{} ", typed.get(..398).unwrap());
+        assert_eq!(pair(&logged, typed.as_bytes()), some("/home/sam/web"));
+    }
+
+    #[test]
+    fn ignores_no_space_of_a_command_too_short_to_be_cut() {
+        assert_eq!(pair("apt install a ", b"apt install abc"), None);
+    }
+
     #[test]
     fn accepts_a_command_cut_inside_a_character() {
         let typed = format!("apt install {}é rest", "a".repeat(100));
@@ -576,8 +750,8 @@ mod tests {
             match_folders(&entries, &[line]),
             [matched(Some("/home/sam/web"), 118_000, Some(-18_000))]
         );
-        // The age is the gap between the clocks: an hour and no more.
-        for (before, found) in [(0, true), (3_600, true), (3_601, false), (-1, false)] {
+        // The age is the gap between the clocks: less than half an hour.
+        for (before, found) in [(0, true), (1_799, true), (1_800, false), (-1, false)] {
             let line = hook_in(118_000 - before, -18_000, "/home/sam/web");
             let folder = folders(&entries, &[line]).remove(0);
             assert_eq!(folder.is_some(), found, "{before}");
@@ -598,14 +772,12 @@ mod tests {
             match_folders(&entries, &[hook_in(99_998, 0, "/home/sam/web")]),
             [matched(Some("/home/sam/web"), 100_000, Some(0))]
         );
-        assert_eq!(
-            match_folders(&entries, &[hook(99_998, "/home/sam/web")]),
-            [matched(None, 118_000, None)]
-        );
-        assert_eq!(
-            match_folders(&entries, &[hook(117_998, "/home/sam/web")]),
-            [matched(Some("/home/sam/web"), 118_000, None)]
-        );
+        for written in [99_998, 117_998] {
+            assert_eq!(
+                match_folders(&entries, &[unzoned(written, "/home/sam/web")]),
+                [matched(None, 118_000, None)]
+            );
+        }
     }
 
     #[test]
@@ -639,21 +811,163 @@ mod tests {
             match_folders(&entries, &[hook_in(99_998, 0, "/home/sam/web")]),
             [matched(Some("/home/sam/web"), 100_000, Some(0))]
         );
-        assert_eq!(folders(&entries, &[hook(99_998, "/home/sam/web")]), [None]);
+        assert_eq!(
+            folders(&entries, &[unzoned(99_998, "/home/sam/web")]),
+            [None]
+        );
     }
 
     #[test]
-    fn picks_the_nearest_clock_of_lines_of_both_kinds() {
+    fn gives_neither_folder_nor_time_from_a_line_without_an_offset() {
+        let entries = [at(205)];
+        assert_eq!(
+            match_folders(&entries, &[unzoned(200, "/home/sam/web")]),
+            [matched(None, 205, None)]
+        );
+        assert_eq!(
+            match_folders(&entries, &[hook(200, "/home/sam/web")]),
+            [matched(Some("/home/sam/web"), 205, Some(0))]
+        );
+    }
+
+    /// It could be the entry's own, made where the clocks were 12 hours behind
+    /// UTC to 14 hours ahead, less than half an hour before the entry.
+    #[test]
+    fn doubts_a_match_that_a_line_without_an_offset_could_be() {
+        let found = |other: HookLine| {
+            let hooks = [other, hook(99_998, "/home/sam/web")];
+            folders(&[at(100_000)], &hooks).remove(0)
+        };
+        let written = |ago: i64| unzoned(100_000_i64.checked_sub(ago).unwrap(), "/home/sam/a");
+        // The first and last that could be, and the next ones out.
+        for ago in [3_600, 52_199, -43_200] {
+            assert_eq!(found(written(ago)), None, "{ago}");
+        }
+        for ago in [52_200, -43_201] {
+            assert_eq!(found(written(ago)), some("/home/sam/web"), "{ago}");
+        }
+        let another_command = HookLine {
+            command: b"apt install curl".to_vec(),
+            ..written(3_600)
+        };
+        let another_user = HookLine {
+            uid: 1001,
+            ..written(3_600)
+        };
+        for other in [another_command, another_user] {
+            assert_eq!(found(other), some("/home/sam/web"));
+        }
+    }
+
+    /// A line written between another and the entry is of a later run, whether
+    /// or not it says what the clock showed.
+    #[test]
+    fn never_goes_back_past_a_line_without_an_offset() {
+        let upgrade = |time: i64| HookLine {
+            command: b"apt upgrade".to_vec(),
+            ..unzoned(time, "/home/sam/a")
+        };
+        let found = |other: HookLine| {
+            let hooks = [hook(99_000, "/home/sam/web"), other];
+            folders(&[at(100_000)], &hooks).remove(0)
+        };
+        assert_eq!(found(upgrade(99_500)), None);
+        // One from before the line, and one from after the entry.
+        assert_eq!(found(upgrade(98_000)), some("/home/sam/web"));
+        assert_eq!(found(upgrade(100_001)), some("/home/sam/web"));
+    }
+
+    /// The own line of an install seems later than its entry if the clocks
+    /// went back between them.
+    #[test]
+    fn takes_no_line_when_the_own_one_may_look_later() {
+        let entries = [(
+            Clocks {
+                wall: Some(100_000),
+                local: Some(118_000),
+            },
+            entry(Some(1000), Some("apt install jq")),
+        )];
+        // Written after the moment the entry would have started, had the older
+        // line been its own, and showing a clock `after` seconds past it.
+        let found = |after: i64| {
+            let offset = i32::try_from(after.checked_sub(2).unwrap()).unwrap();
+            let later = hook_in(100_002, offset, "/home/sam/b");
+            match_folders(&entries, &[hook(99_000, "/home/sam/a"), later]).remove(0)
+        };
+        for after in [1, 3_600] {
+            assert_eq!(found(after), matched(None, 118_000, None), "{after}");
+        }
+        assert_eq!(found(3_601), matched(Some("/home/sam/a"), 100_000, Some(0)));
+        // One that another entry takes is not this one's.
         let hooks = [
-            hook(99_990, "/home/sam/old"),
-            hook_in(99_998, 0, "/home/sam/web"),
+            hook(99_000, "/home/sam/a"),
+            hook_in(100_002, 598, "/home/sam/b"),
         ];
-        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
+        assert_eq!(
+            folders(&[at(100_000), at(100_602)], &hooks),
+            [some("/home/sam/a"), some("/home/sam/b")]
+        );
+    }
+
+    #[test]
+    fn finds_both_folders_of_a_command_run_twice_in_an_hour() {
+        let hooks = [hook(1_000, "/home/sam/a"), hook(1_600, "/home/sam/b")];
+        assert_eq!(
+            folders(&[at(1_002), at(1_602)], &hooks),
+            [some("/home/sam/a"), some("/home/sam/b")]
+        );
+    }
+
+    /// The cases of task-7-qa.md, failure 1, and of the limit under it, with
+    /// its numbers: the times of the hook's lines and apt's clock readings.
+    #[test]
+    fn gives_no_wrong_folder_or_time_in_the_reported_cases() {
+        let shown = |wall: i64| {
+            let clocks = Clocks {
+                wall: Some(wall),
+                local: Some(7),
+            };
+            (clocks, entry(Some(1000), Some("apt install jq")))
+        };
+        let removal = HookLine {
+            command: b"apt remove jq".to_vec(),
+            ..unzoned(1_773_485_400, "/home/sam/a")
+        };
+        // Version 1, moved two hours west.
         let hooks = [
-            hook_in(99_990, 0, "/home/sam/old"),
-            hook(99_998, "/home/sam/web"),
+            unzoned(1_773_482_400, "/home/sam/a"),
+            removal,
+            unzoned(1_773_489_600, "/home/sam/b"),
         ];
-        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
+        let entries = [shown(1_773_482_400), shown(1_773_489_600)];
+        for found in match_folders(&entries, &hooks) {
+            assert_eq!(found, matched(None, 7, None));
+        }
+        // Never moved, the second pass of a repeated hour, no offsets.
+        let hooks = [
+            unzoned(1_793_509_800, "/home/sam/a"),
+            unzoned(1_793_514_000, "/home/sam/b"),
+        ];
+        assert_eq!(
+            match_folders(&[shown(1_793_496_000)], &hooks),
+            [matched(None, 7, None)]
+        );
+        // Another run has an offset, and the own line has none.
+        let hooks = [
+            hook_in(1_773_480_600, 7_200, "/home/sam/a"),
+            unzoned(1_773_489_600, "/home/sam/b"),
+        ];
+        assert_eq!(
+            match_folders(&[shown(1_773_489_600)], &hooks),
+            [matched(None, 7, None)]
+        );
+        // The own line is missing, and the computer moved.
+        let hooks = [hook(1_773_482_400, "/home/sam/a")];
+        assert_eq!(
+            match_folders(&[shown(1_773_484_200)], &hooks),
+            [matched(None, 7, None)]
+        );
     }
 
     /// Imports one entry and one hook line, made `offset` seconds from UTC.
@@ -723,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn still_matches_lines_without_an_offset() {
+    fn takes_nothing_from_a_logged_line_without_an_offset() {
         for version_1 in [true, false] {
             let (scratch, paths, mut store) = sources();
             let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
@@ -737,8 +1051,9 @@ mod tests {
             scratch.write("hook.log", line);
             assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
             let saved = store.diary().unwrap().remove(0);
-            assert_eq!(saved.folder, some("/home/sam/web"), "{version_1}");
+            assert_eq!(saved.folder, None, "{version_1}");
             assert_eq!(saved.time, Some(time), "{version_1}");
+            assert_eq!(saved.utc_offset, None, "{version_1}");
         }
     }
 
@@ -753,6 +1068,47 @@ mod tests {
              Install: {}\nEnd-Date: {start}\n",
             list.join(", ")
         )
+    }
+
+    /// An `apt upgrade` of sam's that installed nothing.
+    fn upgraded_only(start: &str) -> String {
+        format!(
+            "\nStart-Date: {start}\nCommandline: apt upgrade\nRequested-By: sam (1000)\n\
+             Upgrade: curl:amd64 (1.0-1, 1.0-2)\nEnd-Date: {start}\n"
+        )
+    }
+
+    /// The folder of `sl`, which a second `apt upgrade` installed, with a hook
+    /// line for each of the `runs` of apt that had one.
+    fn folder_after_an_upgrade(runs: &[(&str, &str)]) -> Option<String> {
+        let (scratch, paths, mut store) = sources();
+        let log = upgraded_only("2026-03-14  10:00:00")
+            + &logged_entry("2026-03-14  10:10:00", "apt upgrade", &["sl"]);
+        scratch.write("apt/history.log", log);
+        let lines: Vec<u8> = runs
+            .iter()
+            .flat_map(|(start, folder)| {
+                let time = store.read_as_utc(start).unwrap().unwrap();
+                let mut line = hook(time, folder);
+                line.command = b"apt upgrade".to_vec();
+                line.encode()
+            })
+            .collect();
+        scratch.write("hook.log", lines);
+        assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
+        assert_eq!(packages(&store), [("sl".to_string(), Source::AptLog)]);
+        store.diary().unwrap().remove(0).folder
+    }
+
+    #[test]
+    fn a_run_that_installed_nothing_uses_up_its_line() {
+        let first = ("2026-03-14 10:00:00", "/home/sam/a");
+        let second = ("2026-03-14 10:10:00", "/home/sam/b");
+        assert_eq!(folder_after_an_upgrade(&[first]), None);
+        assert_eq!(
+            folder_after_an_upgrade(&[first, second]),
+            some("/home/sam/b")
+        );
     }
 
     fn jq() -> String {
@@ -820,7 +1176,7 @@ mod tests {
                 version: Some("1.0-1".to_string()),
                 time: store.to_epoch("2026-03-14 10:20:30").unwrap(),
                 local_time: Some("2026-03-14 10:20:30".to_string()),
-                utc_offset: None,
+                utc_offset: Some(0),
                 command: Some("apt install jq".to_string()),
                 folder: some("/home/sam/web"),
                 uid: Some(1000),

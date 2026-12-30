@@ -27,7 +27,7 @@ pub struct Installed {
     pub automatic: bool,
 }
 
-/// One run of apt that installed something.
+/// One run of apt.
 #[derive(Debug, PartialEq)]
 pub struct Entry {
     /// Local time, as `2026-03-14 10:20:30`.
@@ -35,6 +35,7 @@ pub struct Entry {
     pub command: Option<String>,
     /// The user who asked, if apt recorded one.
     pub uid: Option<u32>,
+    /// Empty if it only upgraded, removed or reinstalled.
     pub installed: Vec<Installed>,
 }
 
@@ -63,16 +64,15 @@ pub fn parse(text: &[u8]) -> Parsed {
             continue;
         }
         match entry(block) {
-            Ok(Some(entry)) => parsed.entries.push(entry),
-            Ok(None) => {}
+            Ok(entry) => parsed.entries.push(entry),
             Err(Damaged) => parsed.skipped = parsed.skipped.saturating_add(1),
         }
     }
     parsed
 }
 
-/// Reads the lines of one entry. `None` means it installed nothing.
-fn entry(lines: &[&str]) -> Result<Option<Entry>, Damaged> {
+/// Reads the lines of one entry.
+fn entry(lines: &[&str]) -> Result<Entry, Damaged> {
     let mut fields: Vec<(&str, &str)> = Vec::new();
     for &line in lines {
         let field = line
@@ -92,17 +92,18 @@ fn entry(lines: &[&str]) -> Result<Option<Entry>, Damaged> {
             .map(|&(_, value)| value)
     };
     let start_local = value("Start-Date").and_then(start).ok_or(Damaged)?;
-    let Some(list) = value("Install") else {
-        return Ok(None);
+    let installed = match value("Install") {
+        Some(list) => installed(list).ok_or(Damaged)?,
+        None => Vec::new(),
     };
-    Ok(Some(Entry {
+    Ok(Entry {
         start_local,
         command: value("Commandline")
             .filter(|command| !command.is_empty())
             .map(str::to_string),
         uid: value("Requested-By").and_then(uid),
-        installed: installed(list).ok_or(Damaged)?,
-    }))
+        installed,
+    })
 }
 
 /// Turns `2026-03-14  10:20:30` into the same with one space.
@@ -150,7 +151,7 @@ fn installed(list: &str) -> Option<Vec<Installed>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Installed, Parsed, parse};
+    use super::{Entry, Installed, parse};
 
     const ENTRY: &str = "\
 Start-Date: 2026-03-14  10:20:30
@@ -244,20 +245,29 @@ End-Date: 2026-03-14  10:20:43
         }
     }
 
+    /// Each had its own line in the hook's log, which it uses up.
     #[test]
-    fn drops_entries_that_install_nothing() {
-        let text = b"Start-Date: 2026-03-14  10:20:30
-Commandline: apt upgrade
-Upgrade: hello:amd64 (2.10-2, 2.10-3)
-End-Date: 2026-03-14  10:20:43
-";
-        assert_eq!(
-            parse(text),
-            Parsed {
-                entries: Vec::new(),
-                skipped: 0
-            }
-        );
+    fn keeps_entries_that_install_nothing() {
+        for did in [
+            "Upgrade: hello:amd64 (2.10-2, 2.10-3)",
+            "Remove: hello:amd64 (2.10-3)",
+            "Reinstall: hello:amd64 (2.10-3)",
+        ] {
+            let text = format!(
+                "Start-Date: 2026-03-14  10:20:30\nCommandline: apt upgrade\n\
+                 Requested-By: sam (1000)\n{did}\nEnd-Date: 2026-03-14  10:20:43\n"
+            );
+            assert_eq!(
+                only_entry(text.as_bytes()),
+                Entry {
+                    start_local: "2026-03-14 10:20:30".to_string(),
+                    command: Some("apt upgrade".to_string()),
+                    uid: Some(1000),
+                    installed: Vec::new(),
+                },
+                "{did}"
+            );
+        }
     }
 
     #[test]
