@@ -126,11 +126,12 @@ fn hex_digit(byte: Option<u8>) -> Result<u8, DecodeError> {
         .ok_or(DecodeError::BadEscape)
 }
 
-/// Reads a whole field as a number.
-fn number<T: std::str::FromStr>(field: &[u8]) -> Result<T, DecodeError> {
+/// Reads a whole field as a number, spelled as [`HookLine::encode`] writes it.
+fn number<T: std::str::FromStr + ToString>(field: &[u8]) -> Result<T, DecodeError> {
     std::str::from_utf8(field)
         .ok()
         .and_then(|text| text.parse().ok())
+        .filter(|value: &T| value.to_string().as_bytes() == field)
         .ok_or(DecodeError::BadNumber)
 }
 
