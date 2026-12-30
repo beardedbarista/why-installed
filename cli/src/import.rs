@@ -204,8 +204,7 @@ fn belongs(line: &HookLine, entry: &Entry) -> bool {
     }
     // Apt may have cut in the middle of a character, or just after a space, and
     // it may end what it cut with one.
-    let start = shown.strip_suffix('\u{fffd}').unwrap_or(&shown);
-    let start = start.trim_end_matches(' ');
+    let start = shown.trim_end_matches([' ', '\u{fffd}']);
     logged.len() >= CUT_AT && typed.starts_with(start)
 }
 
@@ -733,6 +732,16 @@ mod tests {
         let cut = String::from_utf8_lossy(typed.as_bytes().get(..113).unwrap()).into_owned();
         assert!(cut.ends_with('\u{fffd}'), "{cut}");
         assert_eq!(pair(&cut, typed.as_bytes()), some("/home/sam/web"));
+    }
+
+    #[test]
+    fn accepts_a_command_cut_inside_a_character_and_ended_with_a_space() {
+        let typed = format!("apt install {}é rest", "a".repeat(100));
+        let cut = String::from_utf8_lossy(typed.as_bytes().get(..113).unwrap()).into_owned();
+        assert_eq!(
+            pair(&format!("{cut} "), typed.as_bytes()),
+            some("/home/sam/web")
+        );
     }
 
     #[test]
