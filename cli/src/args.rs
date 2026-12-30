@@ -40,7 +40,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
         [Some("why")] => why(None, None),
         [Some("why"), Some(package)] if named(package) => why(Some(package), None),
         [Some("why"), Some(package), Some("--note"), Some(note)]
-            if named(package) && !note.is_empty() =>
+            if named(package) && !note.trim().is_empty() =>
         {
             why(Some(package), Some(note))
         }
@@ -114,6 +114,7 @@ mod tests {
             &["why", "jq", "curl"],
             &["why", "jq", "--note"],
             &["why", "jq", "--note", ""],
+            &["why", "jq", "--note", "  \t "],
             &["why", "jq", "--note", "a", "b"],
             &["why", "--note", "for work"],
             &["why", "--note"],
