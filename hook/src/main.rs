@@ -6,10 +6,13 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hook::{HookLine, MAX_OFFSET};
 
@@ -20,6 +23,16 @@ const LOG: &str = "/var/log/why-installed/hook.log";
 
 /// Says which time zone apt is in.
 const DATE: &str = "/usr/bin/date";
+
+/// How long `date` may take. Apt stops the hook after 2 seconds, and the line
+/// must be written before then.
+const DATE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How often to look whether `date` has ended.
+const POLL: Duration = Duration::from_micros(100);
+
+/// An offset and its newline are 6 bytes. More than this is never read.
+const MOST_PRINTED: u64 = 16;
 
 fn main() {
     // `None` means nothing was recorded. The exit code is 0 either way.
@@ -62,12 +75,46 @@ fn utc_offset(program: &str, tz: Option<&OsStr>) -> Option<i32> {
     if let Some(tz) = tz {
         date.env("TZ", tz);
     }
-    // This takes what it prints, so none of it reaches apt.
-    let output = date.output().ok()?;
-    if !output.status.success() {
+    parse_offset(&output_within(&mut date, DATE_LIMIT)?)
+}
+
+/// Runs `command` with nothing on standard input or error, and gives the start
+/// of what it printed if it succeeded within `limit`. One that takes longer is
+/// killed. Nothing here waits for anything but that limit.
+fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    // A socket and not a pipe, because reading it can be told never to wait.
+    let (ours, theirs) = UnixStream::pair().ok()?;
+    ours.set_nonblocking(true).ok()?;
+    let start = Instant::now();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(theirs))
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            // It is not waited for, since that could hang too. Once the hook
+            // has ended, the system clears it away.
+            child.kill().ok()?;
+            return None;
+        }
+        thread::sleep(POLL);
+    };
+    if !status.success() {
         return None;
     }
-    parse_offset(&output.stdout)
+    let mut printed = Vec::new();
+    match ours.take(MOST_PRINTED).read_to_end(&mut printed) {
+        Ok(_) => Some(printed),
+        // The other end is still open: `command` holds it, and a child that
+        // the program left behind may too.
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Some(printed),
+        Err(_) => None,
+    }
 }
 
 /// Reads `+hhmm` or `-hhmm`, as `date +%z` prints it.
@@ -124,7 +171,10 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    use super::{DATE, cut_back, parse_offset, user_id, utc_offset};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::{DATE, cut_back, output_within, parse_offset, user_id, utc_offset};
 
     /// A log holding one old line, and a handle on it that appends.
     fn log(name: &str) -> (PathBuf, File) {
@@ -223,6 +273,60 @@ mod tests {
         // Missing, failing, and printing something else.
         for program in ["/no/such/date", "/bin/false", "/bin/echo", "/bin/true"] {
             assert_eq!(utc_offset(program, None), None, "{program}");
+        }
+    }
+
+    /// What a shell script printed within `limit`, and how long that took.
+    fn shell(script: &str, limit: Duration) -> (Option<Vec<u8>>, Duration) {
+        let start = Instant::now();
+        let printed = output_within(Command::new("/bin/sh").args(["-c", script]), limit);
+        (printed, start.elapsed())
+    }
+
+    #[test]
+    fn takes_what_is_printed_in_time() {
+        let (printed, _) = shell("echo +0530; echo not this >&2", Duration::from_secs(5));
+        assert_eq!(printed.as_deref(), Some(&b"+0530\n"[..]));
+        assert_eq!(shell("exit 1", Duration::from_secs(5)).0, None);
+        // There is nothing to read on standard input.
+        let (printed, _) = shell("read line || echo closed", Duration::from_secs(5));
+        assert_eq!(printed.as_deref(), Some(&b"closed\n"[..]));
+    }
+
+    #[test]
+    fn stops_a_program_that_hangs() {
+        for script in ["exec sleep 30", "echo +0100; exec sleep 30"] {
+            let (printed, took) = shell(script, Duration::from_millis(200));
+            assert_eq!(printed, None, "{script}");
+            assert!(took >= Duration::from_millis(200), "{script}: {took:?}");
+            assert!(took < Duration::from_secs(5), "{script}: {took:?}");
+        }
+    }
+
+    /// It fills what it writes to, and then waits for a reader.
+    #[test]
+    fn stops_a_program_that_floods_its_output() {
+        for script in ["exec yes", "exec yes +0000"] {
+            let (printed, took) = shell(script, Duration::from_millis(200));
+            assert_eq!(printed, None, "{script}");
+            assert!(took < Duration::from_secs(5), "{script}: {took:?}");
+        }
+        // One that ends is read only so far, which is too much to be an offset.
+        let (printed, _) = shell("yes | head -c 1000", Duration::from_secs(5));
+        let printed = printed.unwrap();
+        assert!(printed.len() < 100, "{}", printed.len());
+        assert_eq!(parse_offset(&printed), None);
+    }
+
+    #[test]
+    fn does_not_wait_for_a_child_that_keeps_the_output_open() {
+        for (script, expected) in [
+            ("sleep 30 & echo +0100", &b"+0100\n"[..]),
+            ("sleep 30 & exit 0", b""),
+        ] {
+            let (printed, took) = shell(script, Duration::from_secs(20));
+            assert_eq!(printed.as_deref(), Some(expected), "{script}");
+            assert!(took < Duration::from_secs(5), "{script}: {took:?}");
         }
     }
 

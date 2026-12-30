@@ -726,6 +726,7 @@ scenario_hanging-date() {
     [[ $(tr '\0' ' ' <"$process/cmdline" 2>/dev/null) != 'sleep 60 ' ]] || left=$((left + 1))
   done
   same 'the hanging date is left running (processes)' 0 "$left"
+  check_offsetless 'date hanging' 'apt-get install -y hello'
 }
 
 case "${1-}" in
