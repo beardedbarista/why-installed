@@ -301,7 +301,8 @@ impl Store {
     }
 
     /// Every install of one package: the latest first and undated ones last. Of
-    /// those with the same time, the one saved last comes first.
+    /// those with the same time, the one saved last comes first. A row without
+    /// a time goes by what apt wrote, read as UTC, which only serves to order.
     ///
     /// # Errors
     ///
@@ -310,20 +311,27 @@ impl Store {
     pub fn history(&self, package: &str) -> Result<Vec<Install>, Error> {
         self.installs(
             "SELECT * FROM installs WHERE package = ?1
-             ORDER BY time IS NULL, time DESC, id DESC",
+             ORDER BY coalesce(time, unixepoch(local_time)) IS NULL,
+                      coalesce(time, unixepoch(local_time)) DESC, id DESC",
             [package],
         )
     }
 
     /// Every install: the oldest first and undated ones last. Of those with the
-    /// same time, the one saved first comes first.
+    /// same time, the one saved first comes first. A row without a time goes by
+    /// what apt wrote, as in [`Store::history`].
     ///
     /// # Errors
     ///
     /// If the database fails.
     #[cfg_attr(not(test), expect(dead_code, reason = "why lists this, in Task 8"))]
     pub fn diary(&self) -> Result<Vec<Install>, Error> {
-        self.installs("SELECT * FROM installs ORDER BY time IS NULL, time, id", [])
+        self.installs(
+            "SELECT * FROM installs
+             ORDER BY coalesce(time, unixepoch(local_time)) IS NULL,
+                      coalesce(time, unixepoch(local_time)), id",
+            [],
+        )
     }
 
     fn installs(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Install>, Error> {
@@ -1007,6 +1015,7 @@ mod tests {
         let at = |command: &str, time: Option<i64>| Install {
             command: Some(command.to_string()),
             time,
+            local_time: None,
             ..logged()
         };
         let scratch = Scratch::new();
@@ -1030,6 +1039,37 @@ mod tests {
         assert_eq!(
             commands(store.diary().unwrap()),
             ["early", "late 1", "late 2", "undated 1", "undated 2"]
+        );
+    }
+
+    #[test]
+    fn sorts_by_apt_text_when_the_time_is_unknown() {
+        let at = |command: &str, time: Option<i64>, local: Option<&str>| Install {
+            command: Some(command.to_string()),
+            time,
+            local_time: local.map(str::to_string),
+            ..logged()
+        };
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        store
+            .save(&[
+                at("undated", None, None),
+                at("late", Some(3_000), Some("1970-01-01 00:50:00")),
+                at("skipped hour", None, Some("1970-01-01 00:33:20")),
+                at("early", Some(1_000), Some("1970-01-01 00:16:40")),
+            ])
+            .unwrap();
+        let commands = |installs: Vec<Install>| -> Vec<String> {
+            installs.into_iter().filter_map(|i| i.command).collect()
+        };
+        assert_eq!(
+            commands(store.history("ripgrep").unwrap()),
+            ["late", "skipped hour", "early", "undated"]
+        );
+        assert_eq!(
+            commands(store.diary().unwrap()),
+            ["early", "skipped hour", "late", "undated"]
         );
     }
 
