@@ -1003,8 +1003,8 @@ mod tests {
         );
     }
 
-    /// The cases of task-7-qa.md, failure 1, and of the limit under it, with
-    /// its numbers: the times of the hook's lines and apt's clock readings.
+    /// Cases found in testing, after a move to another zone or a change of the
+    /// clocks: the times of the hook's lines and apt's clock readings.
     #[test]
     fn gives_no_wrong_folder_or_time_in_the_reported_cases() {
         let shown = |wall: i64| {

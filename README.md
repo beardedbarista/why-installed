@@ -84,6 +84,9 @@ then recorded in `/var/log/why-installed/hook.log`. Only root and the `adm` grou
 can read it, because it holds folder names and commands. Nothing is sent over the
 network.
 
+If you installed the hook before `import` existed, run both commands again. The older
+hook does not record the time zone, so `import` cannot use its folders.
+
 To remove the hook and keep the log:
 
 ```

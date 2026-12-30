@@ -177,7 +177,7 @@ creating duplicates.
 | Source | Gives | Never gives |
 |---|---|---|
 | Apt history logs | Time, command, user, packages, whether each was automatic | Folder |
-| Hook log | Folder | Packages |
+| Hook log | Folder, exact time and offset from UTC | Packages |
 | `~/.bash_history` | Command, package names, and time only if bash saved it | Folder |
 
 **Matching the hook to the apt log.** An unknown folder is acceptable, a wrong one is
@@ -223,8 +223,10 @@ Accepted as too unlikely to be worth a fix:
   old ones, so this takes about a year, unless someone deletes a log. A fix would save
   the used lines in the database.
 - After clocks go back, for summer time, a move west or by hand, the same command can
-  run again when the clock shows the same second as the first time, give or take a
-  second or so. The first install can then get the second one's folder and time.
+  run again when the clock shows nearly the same time as the first time. If the two
+  are closer than the time between the hook and apt's entry, either install can get
+  the other's folder and time. That is usually a second or so, but longer if a
+  package has slow steps or asks questions before it is installed.
 - If the clocks go back by more than an hour in the moment between the hook and apt's
   entry, an unused line of the same command and user from less than 30 minutes before,
   on the new clock, can give the install a wrong folder and time.
@@ -284,12 +286,14 @@ replace it. Between two commands without times, the one saved last is kept.
 
 Apt writes local time without its zone. If a hook line with an offset matches, the
 time is exact, and the offset is stored with it. Otherwise the time assumes the zone
-that the computer has at the first import, and the offset is empty. An exact time
+that the computer has at the first import, and the offset is empty. If clocks in that
+zone skipped the time, it stays unknown until an import in another zone. An exact time
 replaces an assumed one, never the reverse. Apt's own text is stored too and tells
 entries apart, so that importing again in another time zone adds no duplicates.
 
 The database carries SQLite's `application_id` of this tool. One that belongs to
-another program is refused and left unchanged.
+another program is refused and its content left unchanged. If that program left
+unmerged changes beside it, SQLite may merge them into the file.
 
 The source is required and limited to known values by the database itself. Time,
 command, folder and user may be empty, which always means unknown. In Rust these
