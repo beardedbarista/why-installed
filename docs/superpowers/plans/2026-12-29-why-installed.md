@@ -237,7 +237,7 @@ End-Date: 2026-03-14  10:20:43
 
   - `reads_an_entry`: start is `2026-03-14 10:20:30` with one space, uid is 1000, `terraform` is not automatic, and `libexample` is.
   - `keeps_missing_facts_unknown`: without `Requested-By` and `Commandline`, both are `None`.
-  - `drops_entries_that_install_nothing`: an `Upgrade:`-only entry is left out and not counted as skipped.
+  - `keeps_entries_that_install_nothing`: an `Upgrade:`-only entry has nothing installed and is not counted as skipped. (Changed in Task 7; at first it was left out.)
   - `skips_and_counts_damage`: an entry with no `Start-Date`, and one with `Install: broken(`, give `skipped == 2` and do not affect a good entry after them.
   - `never_panics_on_random_input`, as in Task 3.
 - [x] **Step 2: Write failing bash history tests:**
@@ -327,12 +327,12 @@ pub enum Command { Import, Why { package: Option<String>, note: Option<String> }
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 ```
 
-- [x] **Added while building, on the owner's request: time zones.** The hook line becomes version 2 and holds the offset from UTC, `HookLine` gains `offset: Option<i32>`, and `Install` gains `local_time` and `utc_offset`. Matching compares clock readings, so `match_folders` takes them for each entry and returns the folder, the time and the offset. Spec sections 6 to 8 have the rules. New scenarios in `make test-install`: `import`, `zone`, `no-date` and `hanging-date`.
+- [x] **Added while building, on the owner's request: time zones.** The hook line becomes version 2 and holds the offset from UTC, `HookLine` gains `offset: Option<i32>`, and `Install` gains `local_time` and `utc_offset`. Matching compares clock readings, so `match_folders` takes them for each entry and returns the folder, the time and the offset. A line in doubt gives nothing, and `apt_log::parse` also returns entries that installed nothing, because they use up their lines. Spec sections 6 to 8 have the rules. New scenarios in `make test-install`: `import`, `zone`, `no-date` and `hanging-date`.
 - [x] **Step 1: Write failing matching tests:**
   - `matches_the_latest_earlier_line`: of hook lines at 100 and 200, an entry at 205 takes the one at 200.
   - `uses_each_line_once`: two identical entries at 205 and 206 with one hook line give one folder and one `None`.
   - `never_uses_a_later_line`, `needs_the_same_user` and `needs_the_same_command` each give `None`.
-  - `never_uses_a_line_of_another_run`: a matching line gives `None` if a line with another command follows it before the entry, or if it is more than an hour old.
+  - `never_uses_a_line_of_another_run`: a matching line gives `None` if a line with another command follows it before the entry, or if it is 30 minutes old or more.
   - `matches_root_without_a_user`: an entry with no user matches a line from user 0, and its user stays unknown.
   - `ignores_quotes`: logged `apt install -o A=b c` matches the hook's `apt install -o "A=b" c`.
   - `accepts_a_shortened_command`: a 150-byte logged command matches a 300-byte hook command that starts with it; a 20-byte one does not.

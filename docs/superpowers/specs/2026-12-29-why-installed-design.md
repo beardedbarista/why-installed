@@ -137,8 +137,8 @@ SQLite. Later builds reuse that work.
 The user ID comes from `SUDO_UID`, or the process owner if that is not set.
 
 Apt logs local time without its zone, so the hook records how far local time is
-from UTC. It asks `/usr/bin/date +%z`, with the `TZ` that apt gave it, for at most
-a second. If `date` is missing, fails or hangs, the offset is left empty and the
+from UTC. It asks `/usr/bin/date +%z`, with the `TZ` and `TZDIR` that apt gave it, for
+at most a second. If `date` is missing, fails or hangs, the offset is left empty and the
 rest of the line is still written. This is line version 2. Version 1 had no offset
 and can still be read.
 
@@ -180,26 +180,40 @@ creating duplicates.
 | Hook log | Folder | Packages |
 | `~/.bash_history` | Command, package names, and time only if bash saved it | Folder |
 
-**Matching the hook to the apt log.** Clocks are compared, not converted times: what
-the clock showed when the hook ran, from its time and offset, and what apt wrote.
-That works after a move to another zone, and in the hour that repeats when clocks
-go back. A line without an offset is compared in the computer's zone.
+**Matching the hook to the apt log.** An unknown folder is acceptable, a wrong one is
+not, so an entry gets nothing when its line is in doubt.
 
-For each apt entry, take the most recent hook line that is not later than the
-entry's start time. It gives the folder only
-if it is unused, at most an hour old, and has the same command and user. Otherwise
-the folder is unknown. An older line with the same command is never used instead:
-apt runs one install at a time, so that line belongs to another run. If apt names
-no user, the line must be from user 0, which is what the hook writes for root.
+Clocks are compared, not converted times: what the clock showed when the hook ran,
+from its time and offset, and what apt wrote. That works after a move to another
+zone, and in the hour that repeats when clocks go back. For each apt entry, take the
+most recent hook line that is not later than the entry's start time. It counts only
+if all of this holds:
 
-What this cannot settle: if the hook failed to write the line of an install, a line
-of the same command and user from the hour before can take its place. If the clocks
-change between the hook and apt's entry, the folder is unknown.
+- No other entry has used it. Every entry uses up its line, also one that upgraded or
+  removed something and installed nothing.
+- It is less than 30 minutes old. That is the smallest step clocks make for summer
+  time, so a longer gap could hide one.
+- It has the same command and user. If apt names no user, the line must be from user
+  0, which is what the hook writes for root.
+- No other line was written between it and the moment that apt then started. An
+  older line is never used instead: apt runs one install at a time, so it belongs to
+  another run.
+- No unused line with the same command and user seems up to an hour later than the
+  entry. The clocks may have gone back between the hook and apt.
+
+A line without an offset does not say what the clock showed. It gives neither folder
+nor time. If it has the same command and user, and could be the entry's own in some
+time zone, the entry gets nothing from another line either.
+
+What this cannot settle: if the hook failed to write the line of an install, an
+unused line of the same command and user from less than 30 minutes before, on the
+clock, can take its place. If the clocks change between the hook and apt's entry, the
+folder is unknown.
 
 Apt removes quotes from the command it logs and cuts long ones short, at no less
 than 100 bytes. So "same command" means equal once quotes and line breaks are
 removed from both, or, when the logged command is at least 100 bytes long, that the
-hook's command starts with it.
+hook's command starts with it, not counting spaces at the end.
 
 **Bash history rules.**
 
