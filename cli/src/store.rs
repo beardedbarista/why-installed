@@ -651,8 +651,9 @@ mod tests {
             .unwrap();
         // The rows already there are changed before the batch fails.
         let filled = with_details(logged(), "/home/sam/web", 1000, false);
+        let third = typed("apt install ripgrep fd-find", 3_000);
         store
-            .save(&[first(), filled, bare("bad", Source::ShellHistory)])
+            .save(&[third, filled, bare("bad", Source::ShellHistory)])
             .unwrap_err();
         assert_eq!(store.diary().unwrap(), [logged(), second()]);
     }
@@ -721,6 +722,24 @@ mod tests {
             assert_eq!(store.save(&[second]).unwrap(), 0, "{name}");
             assert_eq!(store.history("ripgrep").unwrap(), [saved()], "{name}");
         }
+    }
+
+    /// Zero is a time like any other, and unknown is not zero.
+    #[test]
+    fn an_unknown_time_is_not_time_zero() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let at_zero = || typed("apt install ripgrep", 0);
+        store.save(&[at_zero()]).unwrap();
+        store.save(&[undated("apt install ripgrep jq")]).unwrap();
+        assert_eq!(store.history("ripgrep").unwrap(), [at_zero()]);
+
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let before_1970 = || typed("apt install ripgrep jq", -1);
+        store.save(&[undated("apt install ripgrep")]).unwrap();
+        store.save(&[before_1970()]).unwrap();
+        assert_eq!(store.history("ripgrep").unwrap(), [before_1970()]);
     }
 
     #[test]
