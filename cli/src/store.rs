@@ -628,6 +628,31 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_of_both_sources_is_saved_whole_or_not_at_all() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let first = || typed("apt install ripgrep", 1_000);
+        let second = || typed("apt install ripgrep jq", 2_000);
+        assert_eq!(store.save(&[first(), logged(), second()]).unwrap(), 2);
+        assert_eq!(store.diary().unwrap(), [logged(), second()]);
+        assert_eq!(store.save(&[first(), logged(), second()]).unwrap(), 0);
+
+        scratch
+            .direct()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON installs WHEN new.package = 'bad'
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+            )
+            .unwrap();
+        // The rows already there are changed before the batch fails.
+        let filled = with_details(logged(), "/home/sam/web", 1000, false);
+        store
+            .save(&[first(), filled, bare("bad", Source::ShellHistory)])
+            .unwrap_err();
+        assert_eq!(store.diary().unwrap(), [logged(), second()]);
+    }
+
+    #[test]
     fn replaces_shell_history_rows() {
         let first = || with_details(typed("apt install ripgrep", 1_000), "/tmp", 1000, false);
         let cases = [
