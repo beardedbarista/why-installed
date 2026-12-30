@@ -13,7 +13,7 @@ Apt does keep its own log, but it throws it out after about a year and never
 mentions which project you were working on. The end goal is a short package list,
 with reasons, so you can set up a new machine without playing detective.
 
-> **Work in progress.** It already takes notes. It just can't answer questions yet.
+> **Work in progress.** It takes notes and files them away. It just can't answer questions yet.
 
 ## Status
 
@@ -24,10 +24,10 @@ with reasons, so you can set up a new machine without playing detective.
 | Log line format | Done |
 | Hook that records each install, tested with real installs | Done |
 | Automatic checks on GitHub | Done |
-| Read apt's logs and bash history | Done, not connected to a command yet |
-| SQLite database | Done, not connected to a command yet |
-| `why-installed import` | Next |
-| `why-installed why` | Planned |
+| Read apt's logs and bash history | Done |
+| SQLite database | Done |
+| `why-installed import` | Done |
+| `why-installed why` | Next |
 | `why-installed export` | Planned |
 | Full test from install to a rebuilt machine | Planned |
 
@@ -51,18 +51,24 @@ No note yet. Why did you install it? >
 
 Apt runs a small program, the hook, before each install, upgrade or removal. The
 hook finds the apt command that started it, and adds one line to a log: the time,
-the user, the folder and the command. Later, a separate program that needs no root access will
-combine that with apt's own logs and your bash history.
+the time zone, the user, the folder and the command. `why-installed import`, which
+runs as you and not as root, combines that with apt's own logs and your bash
+history in a small database in your home folder.
 
 Two rules matter more than the rest:
 
 - **It must never get in apt's way.** Apt still installs the package if the hook is
   missing, crashes, hangs or meets a full disk. A hook that hangs is stopped after
-  2 seconds. Normally it adds about 5 ms.
+  2 seconds. Normally it adds about 10 ms.
 - **It must never show a guess as a fact.** If something was not recorded, it is
   `unknown`.
 
-## Try the hook
+There is one time it has to assume something. Apt doesn't write down its time zone,
+so for installs the hook never saw, such as those from before you set it up, the
+time assumes the zone your computer is in at the first import. The database marks
+which times are exact.
+
+## Try it
 
 It has been tested in Ubuntu 24.04 containers with apt 2.8.4, not yet on an
 everyday machine. You need an x86-64 machine with Ubuntu 24.04, `make`, and Docker
@@ -85,6 +91,16 @@ sudo scripts/hook.sh uninstall
 ```
 
 Automatic updates are not recorded, because they have no meaningful folder.
+
+To collect your installs, with or without the hook:
+
+```
+dist/why-installed import
+```
+
+Run it as yourself, not with `sudo`. It saves them in
+`~/.local/share/why-installed/why.db`, which only you can read, and running it again
+adds only what is new. There is no command to show them yet.
 
 ## Development
 

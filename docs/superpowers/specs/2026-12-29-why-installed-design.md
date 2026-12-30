@@ -132,9 +132,16 @@ SQLite. Later builds reuse that work.
    processes to the topmost one, because the lower one has moved to `/tmp`.
 3. If none is found, write nothing. This covers automatic updates and the
    graphical software centre, which have no meaningful folder.
-4. Append one line: format version, time, user ID, folder, command.
+4. Append one line: format version, time, offset from UTC, user ID, folder, command.
 
 The user ID comes from `SUDO_UID`, or the process owner if that is not set.
+
+Apt logs local time without its zone, so the hook records how far local time is
+from UTC. It asks `/usr/bin/date +%z`, with the `TZ` that apt gave it, for at most
+a second. If `date` is missing, fails or hangs, the offset is left empty and the
+rest of the line is still written. This is line version 2. Version 1 had no offset
+and can still be read.
+
 Backslashes, tabs, newlines and bytes that are not valid UTF-8 are escaped. The
 line is written with a single append.
 
@@ -173,12 +180,21 @@ creating duplicates.
 | Hook log | Folder | Packages |
 | `~/.bash_history` | Command, package names, and time only if bash saved it | Folder |
 
-**Matching the hook to the apt log.** For each apt entry, take the most recent
-hook line that is not later than the entry's start time. It gives the folder only
+**Matching the hook to the apt log.** Clocks are compared, not converted times: what
+the clock showed when the hook ran, from its time and offset, and what apt wrote.
+That works after a move to another zone, and in the hour that repeats when clocks
+go back. A line without an offset is compared in the computer's zone.
+
+For each apt entry, take the most recent hook line that is not later than the
+entry's start time. It gives the folder only
 if it is unused, at most an hour old, and has the same command and user. Otherwise
 the folder is unknown. An older line with the same command is never used instead:
 apt runs one install at a time, so that line belongs to another run. If apt names
 no user, the line must be from user 0, which is what the hook writes for root.
+
+What this cannot settle: if the hook failed to write the line of an install, a line
+of the same command and user from the hour before can take its place. If the clocks
+change between the hook and apt's entry, the folder is unknown.
 
 Apt removes quotes from the command it logs and cuts long ones short, at no less
 than 100 bytes. So "same command" means equal once quotes and line breaks are
@@ -214,7 +230,7 @@ that is not set. The folder and file are private to the user. The
 tool refuses to run as root, so it cannot create a second database by accident **(call)**.
 
 - **installs:** package, architecture, version, time, the local time as apt wrote
-  it, command, folder, user, automatic or chosen, and source.
+  it, offset from UTC, command, folder, user, automatic or chosen, and source.
 - **notes:** package, text, time written. One note per package.
 
 Saving an apt log entry again fills in its unknown facts and never changes a known
@@ -222,9 +238,14 @@ one. Bash history keeps one row per package, for the latest command. A command
 with an earlier time, or with no time when the saved one has a time, does not
 replace it. Between two commands without times, the one saved last is kept.
 
-Apt writes local time without its zone. The time is worked out in the zone of the
-computer when the entry is first imported. Apt's own text is stored too and tells
+Apt writes local time without its zone. If a hook line with an offset matches, the
+time is exact, and the offset is stored with it. Otherwise the time assumes the zone
+that the computer has at the first import, and the offset is empty. An exact time
+replaces an assumed one, never the reverse. Apt's own text is stored too and tells
 entries apart, so that importing again in another time zone adds no duplicates.
+
+The database carries SQLite's `application_id` of this tool. One that belongs to
+another program is refused and left unchanged.
 
 The source is required and limited to known values by the database itself. Time,
 command, folder and user may be empty, which always means unknown. In Rust these

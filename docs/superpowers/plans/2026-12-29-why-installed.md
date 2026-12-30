@@ -317,7 +317,7 @@ pub fn installed_packages() -> Result<BTreeSet<String>, Error>;  // dpkg-query
 pub fn read_maybe_gzip(path: &Path) -> Result<Vec<u8>, Error>;   // gzip -dc for .gz
 // import.rs
 pub struct Paths { pub apt_logs: PathBuf, pub hook_log: PathBuf, pub bash_history: PathBuf,
-    pub installer_status: PathBuf, pub database: PathBuf }
+    pub database: PathBuf }
 pub struct Report { pub added: usize, pub skipped: usize, pub warnings: Vec<String> }
 pub fn match_folders(entries: &[(i64, Entry)], hooks: &[HookLine]) -> Vec<Option<String>>;
 pub fn refresh(store: &mut Store, paths: &Paths) -> Result<Report, Error>;   // apt and hook logs
@@ -327,7 +327,8 @@ pub enum Command { Import, Why { package: Option<String>, note: Option<String> }
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 ```
 
-- [ ] **Step 1: Write failing matching tests:**
+- [x] **Added while building, on the owner's request: time zones.** The hook line becomes version 2 and holds the offset from UTC, `HookLine` gains `offset: Option<i32>`, and `Install` gains `local_time` and `utc_offset`. Matching compares clock readings, so `match_folders` takes them for each entry and returns the folder, the time and the offset. Spec sections 6 to 8 have the rules. New scenarios in `make test-install`: `import`, `zone`, `no-date` and `hanging-date`.
+- [x] **Step 1: Write failing matching tests:**
   - `matches_the_latest_earlier_line`: of hook lines at 100 and 200, an entry at 205 takes the one at 200.
   - `uses_each_line_once`: two identical entries at 205 and 206 with one hook line give one folder and one `None`.
   - `never_uses_a_later_line`, `needs_the_same_user` and `needs_the_same_command` each give `None`.
@@ -335,7 +336,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `matches_root_without_a_user`: an entry with no user matches a line from user 0, and its user stays unknown.
   - `ignores_quotes`: logged `apt install -o A=b c` matches the hook's `apt install -o "A=b" c`.
   - `accepts_a_shortened_command`: a 150-byte logged command matches a 300-byte hook command that starts with it; a 20-byte one does not.
-- [ ] **Step 2: Write failing import tests** on temporary folders:
+- [x] **Step 2: Write failing import tests** on temporary folders:
   - `imports_plain_and_gzipped_logs`, and running it again adds `0`.
   - `prefers_apt_logs_over_shell_history`: a package in both has no shell-history row.
   - `drops_names_that_are_not_installed`: the typo `gti` is not stored.
@@ -344,11 +345,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `another_time_zone_adds_nothing`: the same logs imported again under another `TZ` add `0` and change nothing.
   - `remembers_what_deleted_logs_explained`: a package from an apt log that is gone since gets no shell-history row.
   - `ignores_an_unfinished_hook_line`: a last line without a newline gives no folder, warning or skipped entry.
-- [ ] **Step 3: Write failing argument tests:** each form in spec section 9 parses; an unknown command, an extra argument, `--note` without text, and `--note` without a package are usage errors.
-- [ ] **Step 4: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 5: Implement, and connect `import` in `main.rs`.** It prints `Imported 12 new installs.` and, if there were any, `Skipped 1 damaged entry.` with the real numbers. Refuse to run as root with exit `2`.
-- [ ] **Step 6: Run** `make check`. Expected: pass.
-- [ ] **Step 7: Commit** `Import past installs`.
+- [x] **Step 3: Write failing argument tests:** each form in spec section 9 parses; an unknown command, an extra argument, `--note` without text, and `--note` without a package are usage errors.
+- [x] **Step 4: Run** `make check`. Expected: fails because the functions do not exist.
+- [x] **Step 5: Implement, and connect `import` in `main.rs`.** It prints `Imported 12 new installs.` and, if there were any, `Skipped 1 damaged entry.` with the real numbers. Refuse to run as root with exit `2`.
+- [x] **Step 6: Run** `make check`. Expected: pass.
+- [x] **Step 7: Commit** `Import past installs`.
 
 ---
 
@@ -368,6 +369,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `accepts_an_architecture`: `why hello:amd64` finds `hello`.
   - `diary_puts_undated_last`.
   - `distinguishes_missing_records`: an installed package with no record and a name that is not installed give different messages, and both exit `1`.
+  - `shows_the_time_as_apt_wrote_it`: the time shown is apt's own text, whatever the computer's zone is now. The converted time only sorts.
+  - `apt_rows_hide_the_shell_history_row`: a package with rows from both is listed and counted from apt's alone.
   - `asks_only_at_a_terminal`: with input or output redirected there is no prompt; Enter alone saves nothing; `--note` saves without asking.
 - [ ] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
 - [ ] **Step 3: Implement and connect.** An installed package with no record can still be given a note.
@@ -385,6 +388,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 - Produces:
 
 ```rust
+// import.rs: `Paths` gains `installer_status: PathBuf`
 // system.rs
 pub fn manual_packages() -> Result<BTreeSet<String>, Error>;     // apt-mark showmanual
 // export.rs
