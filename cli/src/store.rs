@@ -380,6 +380,11 @@ fn version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
+/// Which program the database belongs to, or 0 if none has said.
+fn application_id(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("PRAGMA application_id", [], |row| row.get(0))
+}
+
 /// Creates an empty database file that only this user can read, unless there
 /// is a file already. SQLite would create one that others can read, and gives
 /// its journal the mode of the database.
@@ -412,7 +417,8 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
             let objects: i64 =
                 transaction
                     .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-            if objects != 0 {
+            // Even an empty one may be marked as another program's.
+            if objects != 0 || application_id(&transaction)? != 0 {
                 return Err(NOT_OURS.into());
             }
             transaction.execute_batch(SCHEMA)?;
@@ -420,8 +426,7 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
             found = VERSION;
         }
     }
-    let id: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    if id != APPLICATION_ID {
+    if application_id(&connection)? != APPLICATION_ID {
         return Err(NOT_OURS.into());
     }
     if found != VERSION {
@@ -1184,13 +1189,14 @@ mod tests {
     }
 
     #[test]
-    fn leaves_a_versioned_database_of_another_program_alone() {
-        // Ours is version 1, and another program's may be any.
+    fn leaves_a_marked_database_of_another_program_alone() {
+        // Ours is version 1, and another program's may be any, or have none.
         for set_up in [
             "PRAGMA user_version = 1",
             "PRAGMA user_version = 1; CREATE TABLE installs (title TEXT)",
             "PRAGMA user_version = 2; CREATE TABLE songs (title TEXT)",
             "PRAGMA user_version = 99; PRAGMA application_id = 1234",
+            "PRAGMA application_id = 1234",
         ] {
             let scratch = Scratch::new();
             fs::create_dir(scratch.0.join("data")).unwrap();
