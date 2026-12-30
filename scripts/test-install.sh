@@ -8,7 +8,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall)
+scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
+  kinds automatic broken-log short-write deleted-folder)
 
 # ---- on the host ----
 
@@ -122,9 +123,10 @@ check_fake_ran() {
   fi
 }
 
-# check_line WHAT NUMBER COMMAND: line NUMBER of the hook log, against apt's log.
+# check_line WHAT NUMBER COMMAND SINCE: line NUMBER of the hook log, against
+# apt's log. SINCE is a time taken before the install.
 check_line() {
-  local what=$1 number=$2 command=$3
+  local what=$1 number=$2 command=$3 since=$4
   local line version time uid folder logged
   line=$(sudo sed -n "${number}p" "$log")
   IFS=$'\t' read -r version time uid folder logged <<<"$line"
@@ -150,6 +152,12 @@ check_line() {
     return
   fi
   started=$(date -d "$start" +%s)
+  if ((time >= since)); then
+    pass "$what: hook time $time is not earlier than the start of the install, $since"
+  else
+    fail "$what: hook time is not earlier than the start of the install" \
+      "at least $since" "$time"
+  fi
   if ((time <= started)); then
     pass "$what: hook time $time is not later than Start-Date $started ($start)"
   else
@@ -165,8 +173,9 @@ scenario_record() {
     "grep -c ^Start-Date: $history >>/tmp/entries-at-hook; readlink /proc/\$PPID/cwd >>/tmp/apt-folder || true" |
     sudo tee /etc/apt/apt.conf.d/91probe >/dev/null
 
-  local before
+  local before since
   before=$(grep -c '^Start-Date:' "$history" || true)
+  since=$(date +%s)
   check_install 'real hook' hello
   same 'apt runs its hooks from' /tmp "$(cat /tmp/apt-folder)"
   same "apt had not yet written this install's Start-Date when the hooks ran (entries then)" \
@@ -174,12 +183,18 @@ scenario_record() {
   same 'apt wrote one entry for the install (entries after)' \
     "$((before + 1))" "$(grep -c '^Start-Date:' "$history")"
   same 'lines in the hook log after one install' 1 "$(log_lines)"
-  check_line 'apt-get' 1 'apt-get install -y hello'
-  sudo rm /etc/apt/apt.conf.d/91probe
+  check_line 'apt-get' 1 'apt-get install -y hello' "$since"
 
+  sudo rm /tmp/apt-folder /tmp/entries-at-hook
+  before=$(grep -c '^Start-Date:' "$history")
+  since=$(date +%s)
   as_sam_in_web sudo apt install -y tree
+  same 'apt install: apt runs its hooks from' /tmp "$(cat /tmp/apt-folder)"
+  same "apt install: no Start-Date for it yet when the hooks ran (entries then)" \
+    "$before" "$(cat /tmp/entries-at-hook)"
   same 'lines in the hook log after a second install' 2 "$(log_lines)"
-  check_line 'apt' 2 'apt install -y tree'
+  check_line 'apt' 2 'apt install -y tree' "$since"
+  sudo rm /etc/apt/apt.conf.d/91probe
 
   local status=0
   sudo "$program" || status=$?
@@ -311,6 +326,188 @@ scenario_uninstall() {
   else
     fail 'the log remains after uninstall' "$kept" "$(sudo cat "$log" 2>&1)"
   fi
+}
+
+# check_new_line WHAT BEFORE FOLDER UID COMMAND: exactly one line was added to
+# the BEFORE there were, and its fields decode to these.
+check_new_line() {
+  local what=$1 before=$2 folder=$3 uid=$4 command=$5
+  same "$what: lines added" 1 "$(($(log_lines) - before))"
+  local version time logged_uid logged_folder logged_command
+  IFS=$'\t' read -r version time logged_uid logged_folder logged_command \
+    <<<"$(sudo tail -n 1 "$log")"
+  # %b reads the escapes of the log format: \\ \t \n \xNN.
+  if [[ $(printf '%b.' "$logged_folder") == "$folder." ]]; then
+    pass "$what: folder reads back as ${folder@Q}"
+  else
+    fail "$what: folder" "${folder@Q}" "$logged_folder"
+  fi
+  same "$what: user ID" "$uid" "$logged_uid"
+  same "$what: command" "$command" "$logged_command"
+}
+
+# Other ways of installing than the two in `record`.
+scenario_kinds() {
+  prepare
+  quietly sudo apt-get install -y aptitude
+  local me before odd status=0
+  me=$(id -u)
+
+  before=$(log_lines)
+  as_sam_in_web sudo aptitude install -y hello
+  if installed hello; then
+    pass 'aptitude installed hello'
+  else
+    fail 'aptitude' 'hello to be installed' 'it is not'
+  fi
+  check_new_line 'aptitude' "$before" /home/sam/web "$me" 'aptitude install -y hello'
+
+  before=$(log_lines)
+  as_sam_in_web sudo apt-get remove -y hello
+  check_new_line 'remove' "$before" /home/sam/web "$me" 'apt-get remove -y hello'
+
+  # A space, a tab, a backslash, a newline and a byte that is not UTF-8.
+  odd=$'/home/sam/web/a b\tc\\d\ne\xfff'
+  mkdir "$odd"
+  before=$(log_lines)
+  (cd "$odd" && quietly sudo apt-get install -y hello)
+  check_new_line 'odd folder name' "$before" "$odd" "$me" 'apt-get install -y hello'
+  quietly sudo apt-get remove -y hello
+
+  before=$(log_lines)
+  as_sam_in_web sudo sh -c 'cd /tmp && apt-get install -y hello'
+  check_new_line 'sudo sh -c with cd' "$before" /tmp "$me" 'apt-get install -y hello'
+  quietly sudo apt-get remove -y hello
+
+  before=$(log_lines)
+  as_sam_in_web sudo env -u SUDO_UID apt-get install -y hello
+  check_new_line 'root without sudo' "$before" /home/sam/web 0 'apt-get install -y hello'
+
+  before=$(log_lines)
+  as_sam_in_web sudo apt-get install -y no-such-package >/dev/null || status=$?
+  same 'installing a package that does not exist exits' 100 "$status"
+  same 'installing a package that does not exist writes nothing (lines)' \
+    "$before" "$(log_lines)"
+}
+
+# Installs that no apt command started, so there is no folder to record.
+scenario_automatic() {
+  prepare
+  quietly sudo apt-get install -y python3-apt
+  echo 'DPkg::Pre-Invoke {"echo ran >>/tmp/hooks-ran";};' |
+    sudo tee /etc/apt/apt.conf.d/91probe >/dev/null
+  local before
+  before=$(log_lines)
+  as_sam_in_web sudo python3 -c \
+    'import apt; cache = apt.Cache(); cache["hello"].mark_install(); cache.commit()'
+  if installed hello && [[ -s /tmp/hooks-ran ]]; then
+    pass 'a python3-apt program installed hello, and apt ran its hooks'
+  else
+    fail 'python3-apt' 'hello installed and the hooks run' 'one of them did not happen'
+  fi
+  same 'python3-apt writes nothing (lines)' "$before" "$(log_lines)"
+}
+
+# hello_output NAME: installs hello, keeps what apt printed as NAME, removes it.
+hello_output() {
+  local status=0
+  (cd /home/sam/web && sudo "${@:2}" apt-get install -y hello </dev/null \
+    >"/tmp/$1.out" 2>"/tmp/$1.err") || status=$?
+  if ((status == 0)) && installed hello; then
+    pass "$1: apt-get install -y hello succeeded"
+  else
+    fail "$1" 'apt-get install -y hello to succeed' "exit code $status"
+  fi
+  quietly sudo apt-get remove -y hello
+}
+
+# check_same_output NAME: apt printed what it prints without the hook.
+check_same_output() {
+  if cmp -s /tmp/bare.out "/tmp/$1.out" && cmp -s /tmp/bare.err "/tmp/$1.err"; then
+    pass "$1: apt printed the same as without the hook"
+  else
+    fail "$1: output" 'the same as without the hook' \
+      "$(diff /tmp/bare.out "/tmp/$1.out"; diff /tmp/bare.err "/tmp/$1.err")"
+  fi
+}
+
+scenario_broken-log() {
+  quietly sudo apt-get update
+  quietly sudo apt-get install -y hello
+  quietly sudo apt-get remove -y hello
+  hello_output bare
+  quietly sudo /work/scripts/hook.sh install
+
+  # Root without this capability cannot read the folder apt was run from.
+  hello_output 'no SYS_PTRACE' setpriv --bounding-set=-sys_ptrace --inh-caps=-sys_ptrace
+  check_same_output 'no SYS_PTRACE'
+  # The removal afterwards has the capability, so only installs are counted.
+  same 'without SYS_PTRACE the install writes nothing (install lines)' \
+    0 "$(sudo grep -c 'apt-get install' "$log" || true)"
+
+  sudo ln -sf /dev/full "$log"
+  hello_output 'full disk'
+  check_same_output 'full disk'
+
+  sudo rm "$log"
+  sudo mkdir "$log"
+  hello_output 'log is a folder'
+  check_same_output 'log is a folder'
+}
+
+# A log that can take only part of the line, as on a nearly full disk. A file
+# size limit cuts the write short in the same way. The log is mostly a hole.
+scenario_short-write() {
+  prepare
+  local limit=204800 size old lines
+  size=$((limit * 1024 - 56))
+  sudo truncate -s $((size - 1)) "$log"
+  echo | sudo tee -a "$log" >/dev/null
+  old=$(sudo sha256sum <"$log")
+  as_sam_in_web sudo bash -c "ulimit -f $limit; exec apt-get install -y hello sl"
+  if installed hello && installed sl; then
+    pass 'short write: apt succeeded'
+  else
+    fail 'short write' 'hello and sl installed' 'they are not'
+  fi
+  same 'short write: size of the log afterwards' "$size" "$(sudo stat -c %s "$log")"
+  same 'short write: the log is byte for byte as before' \
+    "$old" "$(sudo sha256sum <"$log")"
+
+  # With room again, the next install is recorded after what was there.
+  lines=$(log_lines)
+  as_sam_in_web sudo apt-get install -y tree
+  check_new_line 'after the short write' "$lines" /home/sam/web "$(id -u)" \
+    'apt-get install -y tree'
+  same 'after the short write: the older log is unchanged' \
+    "$old" "$(sudo head -c "$size" "$log" | sha256sum)"
+}
+
+# install_from_removed FOLDER: installs hello from FOLDER after removing it, and
+# requires one line with that folder's name.
+install_from_removed() {
+  local before
+  before=$(log_lines)
+  (cd "$1" && rmdir "$1" && quietly sudo apt-get install -y hello)
+  check_new_line "removed ${1##*/}" "$before" "$1" "$(id -u)" 'apt-get install -y hello'
+  quietly sudo apt-get remove -y hello
+}
+
+# The kernel adds " (deleted)" to the name of a folder that has been removed.
+scenario_deleted-folder() {
+  prepare
+  mkdir /home/sam/web/gone
+  install_from_removed /home/sam/web/gone
+
+  # A real folder may end the same way, before and after it is removed.
+  local kept='/home/sam/web/old (deleted)' before
+  mkdir "$kept"
+  before=$(log_lines)
+  (cd "$kept" && quietly sudo apt-get install -y hello)
+  check_new_line 'real folder ending in (deleted)' "$before" "$kept" "$(id -u)" \
+    'apt-get install -y hello'
+  quietly sudo apt-get remove -y hello
+  install_from_removed "$kept"
 }
 
 case "${1-}" in
