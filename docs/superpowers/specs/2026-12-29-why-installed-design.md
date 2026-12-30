@@ -206,12 +206,17 @@ only when the owner runs `import` **(call)**.
 ## 8. Stored data
 
 SQLite at `$XDG_DATA_HOME/why-installed/why.db`, or under `~/.local/share` if
-that is not set. The folder and file are private to the user. The tool refuses to run as
-root, so it cannot create a second database by accident **(call)**.
+that is not set. The folder and file are private to the user. The
+tool refuses to run as root, so it cannot create a second database by accident **(call)**.
 
 - **installs:** package, architecture, version, time, command, folder, user,
   automatic or chosen, and source.
 - **notes:** package, text, time written. One note per package.
+
+Saving an apt log entry again fills in its unknown facts and never changes a known
+one. Bash history keeps one row per package, for the latest command. A command
+with an earlier time, or with no time when the saved one has a time, does not
+replace it. Between two commands without times, the one saved last is kept.
 
 The source is required and limited to known values by the database itself. Time,
 command, folder and user may be empty, which always means unknown. In Rust these

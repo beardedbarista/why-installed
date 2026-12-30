@@ -284,12 +284,12 @@ impl Store {
   - `fills_in_a_folder_later`: saving the same install again with a folder fills the unknown one; saving again without it keeps it.
   - `keeps_unknowns`: every optional field reads back as `None`.
   - `rejects_an_unknown_source`: a direct SQL insert with source `guess` fails.
-  - `replaces_shell_history_rows`: a second shell-history command for one package replaces the first.
+  - `replaces_shell_history_rows`: a second shell-history command for one package replaces the first, unless its time is earlier, or unknown while the first one's is known.
   - `reinstall_keeps_the_note`: two dated installs give the later one first, and the note is unchanged.
-  - `converts_local_time`: with `TZ=America/New_York`, `2026-03-14 10:20:30` gives `1773498030` and back; `nonsense` gives `None`.
+  - `converts_local_time`: with New York's time zone rules, `2026-03-14 10:20:30` gives `1773498030` and back; `nonsense` gives `None`.
   - `second_writer_waits`: with a write held for 200 ms by another connection, `save` succeeds.
 - [x] **Step 2: Run** `make check`. Expected: fails because `Store` does not exist.
-- [x] **Step 3: Implement.** Use `STRICT` tables, a `CHECK` on source, a unique index on source, package, architecture, time and command that treats `NULL` as equal, one transaction per `save`, and a 5-second busy timeout. Let SQLite convert times. Record a schema version with `PRAGMA user_version = 1`, and refuse a newer one. Refuse a database that has no version but has tables: it is another program's.
+- [x] **Step 3: Implement.** Use `STRICT` tables, a `CHECK` on source, a unique index for apt log rows on source, package, architecture, time and command that treats `NULL` as equal, another for shell history on package alone, one transaction per `save`, and a 5-second busy timeout. Let SQLite convert times. Record a schema version with `PRAGMA user_version = 1`, and refuse a newer one. Refuse a database that has no version but has tables: it is another program's.
 - [x] **Step 4: Run** `make check`. Expected: pass.
 - [x] **Step 5: Commit** `Store installs and notes in SQLite`.
 
