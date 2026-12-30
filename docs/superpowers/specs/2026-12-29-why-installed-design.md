@@ -205,15 +205,31 @@ A line without an offset does not say what the clock showed. It gives neither fo
 nor time. If it has the same command and user, and could be the entry's own in some
 time zone, the entry gets nothing from another line either.
 
-What this cannot settle: if the hook failed to write the line of an install, an
-unused line of the same command and user from less than 30 minutes before, on the
-clock, can take its place. If the clocks change between the hook and apt's entry, the
-folder is unknown.
+What this cannot settle:
+
+- If the hook failed to write the line of an install, an unused line of the same
+  command and user from less than 30 minutes before, on the clock, can take its
+  place. A line also counts as unused once apt has deleted the log with its entry.
+- If the clocks change between the hook and apt's entry, the folder is unknown.
+
+Accepted as too unlikely to be worth a fix:
+
+- In the hour that repeats when clocks go back, the same command run twice, an hour
+  apart to within a second or so, can give the first install the second one's folder
+  and time.
+- On Ubuntu 26.04, `date` is a different program and reads some unusual time zone
+  settings differently from apt: a `TZ` such as `EST5EDT` or `CET-1CEST`, a zone name
+  in the wrong case, or a `TZDIR` that is missing or has other zone files. The hook
+  then records a wrong offset, so the time can be wrong, and so can the folder of a
+  command run more than once. If this ever matters, start with how the hook asks for
+  the offset (section 6).
+- `date +%z` leaves out seconds. With a made-up `TZ` whose offset has seconds, the
+  time can be up to 59 seconds wrong. No zone now in use has such an offset.
 
 Apt removes quotes from the command it logs and cuts long ones short, at no less
 than 100 bytes. So "same command" means equal once quotes and line breaks are
 removed from both, or, when the logged command is at least 100 bytes long, that the
-hook's command starts with it, not counting spaces at the end.
+hook's command starts with it, not counting spaces or half a character at the end.
 
 **Bash history rules.**
 
