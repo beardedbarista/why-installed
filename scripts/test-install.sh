@@ -9,7 +9,7 @@ set -euo pipefail
 export LC_ALL=C
 
 scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
-  kinds automatic broken-log short-write deleted-folder)
+  kinds automatic broken-log short-write deleted-folder import)
 
 # ---- on the host ----
 
@@ -545,6 +545,85 @@ scenario_deleted-folder() {
     'apt-get install -y hello'
   quietly sudo apt-get remove -y hello
   install_from_removed "$kept"
+}
+
+database=/home/sam/.local/share/why-installed/why.db
+
+# run_import: runs `why-installed import` as sam, away from any project folder,
+# and sets `status`, `out` and `err`.
+run_import() {
+  status=0
+  out=$(cd /tmp && "$@" /work/dist/why-installed import 2>/tmp/import.err) || status=$?
+  err=$(cat /tmp/import.err)
+}
+
+# saved PACKAGE: its rows, with every unknown fact written as NULL.
+saved() {
+  sqlite3 -nullvalue NULL "$database" \
+    "SELECT source, folder, command, uid FROM installs WHERE package = '$1'"
+}
+
+# `why-installed import` on real logs.
+scenario_import() {
+  quietly sudo apt-get update
+  # Installed before the hook is, so nothing recorded its folder.
+  as_sam_in_web sudo apt-get install -y sqlite3
+
+  # Came with the image, so apt's logs do not explain it. `gti` is a typo.
+  printf '%s\n' 'sudo apt install bash gti' 'sudo apt-get install -y hello' \
+    >/home/sam/.bash_history
+
+  run_import env XDG_DATA_HOME=/tmp/before-the-hook
+  same 'import without the hook exits' 0 "$status"
+  same 'import without the hook warns once' \
+    "why-installed: warning: the hook is not installed (there is no $log), so folders will be unknown" \
+    "$err"
+
+  quietly sudo /work/scripts/hook.sh install
+  check_install 'real hook' hello
+  as_sam_in_web sudo apt install -y tree
+
+  run_import env
+  same 'import exits' 0 "$status"
+  same 'import warns about nothing' '' "$err"
+  if [[ $out =~ ^'Imported '[1-9][0-9]*' new installs.'$ ]]; then
+    pass "import says: $out"
+  else
+    fail 'import output' 'Imported N new installs.' "$out"
+  fi
+  run_import env
+  same 'a second import exits' 0 "$status"
+  same 'a second import adds nothing' 'Imported 0 new installs.' "$out"
+
+  run_import sudo
+  same 'import with sudo exits' 2 "$status"
+  same 'import with sudo prints no result' '' "$out"
+  if [[ $err == *root* ]]; then
+    pass "import with sudo says why: $err"
+  else
+    fail 'import with sudo says why' 'a message about root' "$err"
+  fi
+  if sudo test -e /root/.local/share/why-installed; then
+    fail 'import with sudo makes no database' 'no folder under /root' 'there is one'
+  else
+    pass 'import with sudo makes no database'
+  fi
+
+  same 'owner and mode of the database' 'sam:sam 600' "$(stat -c '%U:%G %a' "$database")"
+  same 'owner and mode of its folder' 'sam:sam 700' \
+    "$(stat -c '%U:%G %a' "${database%/*}")"
+
+  local me
+  me=$(id -u)
+  same 'hello: folder, command and user' \
+    "apt_log|/home/sam/web|apt-get install -y hello|$me" "$(saved hello)"
+  same 'tree: folder, command and user' \
+    "apt_log|/home/sam/web|apt install -y tree|$me" "$(saved tree)"
+  same 'installed without the hook: folder is NULL' \
+    "apt_log|NULL|apt-get install -y sqlite3|$me" "$(saved sqlite3)"
+  same 'from bash history: no folder and no user' \
+    'shell_history|NULL|apt install bash gti|NULL' "$(saved bash)"
+  same 'the typo is not saved' '' "$(saved gti)"
 }
 
 case "${1-}" in

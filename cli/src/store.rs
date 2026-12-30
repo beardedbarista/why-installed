@@ -1,5 +1,6 @@
 //! The database of installs and notes.
 
+use std::collections::BTreeSet;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,6 +24,7 @@ const SCHEMA: &str = "
         arch TEXT,
         version TEXT,
         time INTEGER,
+        local_time TEXT,
         command TEXT,
         folder TEXT,
         uid INTEGER,
@@ -33,7 +35,7 @@ const SCHEMA: &str = "
         source,
         package,
         arch IS NULL, ifnull(arch, ''),
-        time IS NULL, ifnull(time, 0),
+        local_time IS NULL, ifnull(local_time, ''),
         command IS NULL, ifnull(command, '')
     ) WHERE source = 'apt_log';
     CREATE UNIQUE INDEX installs_typed ON installs (package)
@@ -50,17 +52,18 @@ const SCHEMA: &str = "
 /// facts filled in, and its known ones are left alone.
 const SAVE_LOGGED: &str = "
     INSERT INTO installs
-        (package, arch, version, time, command, folder, uid, automatic, source)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        (package, arch, version, time, command, folder, uid, automatic, source, local_time)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     ON CONFLICT (
         source,
         package,
         arch IS NULL, ifnull(arch, ''),
-        time IS NULL, ifnull(time, 0),
+        local_time IS NULL, ifnull(local_time, ''),
         command IS NULL, ifnull(command, '')
     ) WHERE source = 'apt_log'
     DO UPDATE SET
         version = coalesce(version, excluded.version),
+        time = coalesce(time, excluded.time),
         folder = coalesce(folder, excluded.folder),
         uid = coalesce(uid, excluded.uid),
         automatic = coalesce(automatic, excluded.automatic)
@@ -74,8 +77,8 @@ const SAVE_LOGGED: &str = "
 /// commands never mix. In `SET` and `WHERE`, a bare column is the old value.
 const SAVE_TYPED: &str = "
     INSERT INTO installs
-        (package, arch, version, time, command, folder, uid, automatic, source)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        (package, arch, version, time, command, folder, uid, automatic, source, local_time)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     ON CONFLICT (package) WHERE source = 'shell_history'
     DO UPDATE SET (arch, version, time, command, folder, uid, automatic) = (
         SELECT
@@ -125,6 +128,9 @@ pub struct Install {
     pub version: Option<String>,
     /// Seconds since 1970.
     pub time: Option<i64>,
+    /// Local time as apt wrote it. It tells apt's entries apart, since `time`
+    /// depends on the time zone of the import. `None` for shell history.
+    pub local_time: Option<String>,
     pub command: Option<String>,
     pub folder: Option<String>,
     pub uid: Option<u32>,
@@ -210,6 +216,7 @@ impl Store {
     /// # Errors
     ///
     /// If SQLite cannot represent the time, or the database fails.
+    #[cfg_attr(not(test), expect(dead_code, reason = "why shows times, in Task 8"))]
     pub fn to_local(&self, epoch: i64) -> Result<String, Error> {
         let local: Option<String> = self
             .connection
@@ -231,12 +238,29 @@ impl Store {
         save(&mut self.connection, installs).map_err(|cause| self.failed(cause))
     }
 
+    /// The packages that have a row from apt's logs.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn logged_packages(&self) -> Result<BTreeSet<String>, Error> {
+        self.connection
+            .prepare("SELECT package FROM installs WHERE source = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([Source::AptLog.name()], |row| row.get(0))?
+                    .collect()
+            })
+            .map_err(|cause| self.failed(cause))
+    }
+
     /// Every install of one package: the latest first and undated ones last. Of
     /// those with the same time, the one saved last comes first.
     ///
     /// # Errors
     ///
     /// If the database fails.
+    #[cfg_attr(not(test), expect(dead_code, reason = "why uses this, in Task 8"))]
     pub fn history(&self, package: &str) -> Result<Vec<Install>, Error> {
         self.installs(
             "SELECT * FROM installs WHERE package = ?1
@@ -251,6 +275,7 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
+    #[cfg_attr(not(test), expect(dead_code, reason = "why lists this, in Task 8"))]
     pub fn diary(&self) -> Result<Vec<Install>, Error> {
         self.installs("SELECT * FROM installs ORDER BY time IS NULL, time, id", [])
     }
@@ -267,6 +292,7 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
+    #[cfg_attr(not(test), expect(dead_code, reason = "why shows notes, in Task 8"))]
     pub fn note(&self, package: &str) -> Result<Option<String>, Error> {
         self.connection
             .query_row(
@@ -283,6 +309,7 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
+    #[cfg_attr(not(test), expect(dead_code, reason = "why writes notes, in Task 8"))]
     pub fn set_note(&mut self, package: &str, text: &str) -> Result<(), Error> {
         // One statement is its own transaction, and takes the write lock at once.
         self.connection
@@ -379,6 +406,7 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
                 install.uid,
                 install.automatic,
                 install.source.name(),
+                install.local_time,
             ])?;
         }
     }
@@ -395,6 +423,7 @@ fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
         arch: row.get("arch")?,
         version: row.get("version")?,
         time: row.get("time")?,
+        local_time: row.get("local_time")?,
         command: row.get("command")?,
         folder: row.get("folder")?,
         uid: row.get("uid")?,
@@ -460,6 +489,7 @@ mod tests {
             arch: None,
             version: None,
             time: None,
+            local_time: None,
             command: None,
             folder: None,
             uid: None,
@@ -473,6 +503,7 @@ mod tests {
             arch: Some("amd64".to_string()),
             version: Some("1.0-1".to_string()),
             time: Some(1_000),
+            local_time: Some("1970-01-01 00:16:40".to_string()),
             command: Some("apt install ripgrep".to_string()),
             ..bare("ripgrep", Source::AptLog)
         }
@@ -531,6 +562,47 @@ mod tests {
         }
     }
 
+    /// Another time zone turns apt's text into another number.
+    #[test]
+    fn the_same_local_time_is_the_same_install() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        assert_eq!(store.save(&[logged()]).unwrap(), 1);
+        for time in [Some(4_600), None] {
+            let elsewhere = Install { time, ..logged() };
+            assert_eq!(store.save(&[elsewhere]).unwrap(), 0, "{time:?}");
+        }
+        assert_eq!(store.history("ripgrep").unwrap(), [logged()]);
+    }
+
+    #[test]
+    fn fills_in_an_unknown_time() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let untimed = Install {
+            time: None,
+            ..logged()
+        };
+        assert_eq!(store.save(&[untimed]).unwrap(), 1);
+        assert_eq!(store.save(&[logged()]).unwrap(), 0);
+        assert_eq!(store.history("ripgrep").unwrap(), [logged()]);
+    }
+
+    #[test]
+    fn lists_what_the_apt_logs_explain() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        store
+            .save(&[
+                logged(),
+                bare("jq", Source::AptLog),
+                bare("fd-find", Source::ShellHistory),
+            ])
+            .unwrap();
+        let logged: Vec<String> = store.logged_packages().unwrap().into_iter().collect();
+        assert_eq!(logged, ["jq", "ripgrep"]);
+    }
+
     #[test]
     fn keeps_unknowns() {
         let scratch = Scratch::new();
@@ -564,9 +636,11 @@ mod tests {
             ("arch", |i| i.arch = Some("i386".to_string())),
             ("unknown arch", |i| i.arch = None),
             ("empty arch", |i| i.arch = Some(String::new())),
-            ("time", |i| i.time = Some(2_000)),
-            ("unknown time", |i| i.time = None),
-            ("time zero", |i| i.time = Some(0)),
+            ("local time", |i| {
+                i.local_time = Some("1970-01-01 00:33:20".to_string());
+            }),
+            ("unknown local time", |i| i.local_time = None),
+            ("empty local time", |i| i.local_time = Some(String::new())),
             ("unknown command", |i| i.command = None),
             ("empty command", |i| i.command = Some(String::new())),
         ];
@@ -766,6 +840,7 @@ mod tests {
             .unwrap();
         let later = || Install {
             time: Some(2_000),
+            local_time: Some("1970-01-01 00:33:20".to_string()),
             ..logged()
         };
         assert_eq!(store.save(&[later()]).unwrap(), 1);
