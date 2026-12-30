@@ -21,6 +21,13 @@ append() {
 prepend() {
   sed -i "1i $2" "$1"
 }
+# Declares rusqlite a second time, as a dev-dependency, exactly as it is declared now.
+add_dev_rusqlite() {
+  local line
+  line=$(grep '^rusqlite = ' cli/Cargo.toml) || return
+  append cli/Cargo.toml "[dev-dependencies]
+$line"
+}
 
 mkdir "$work/clean"
 tar --exclude=./.git --exclude=./.cache --exclude=./.superpowers \
@@ -78,12 +85,38 @@ plant 'badly indented line' 'format' 'Diff in' \
 plant 'member without the shared lints' 'lint rules' 'hook/Cargo.toml lacks [lints]' \
   sed -i '/^\[lints\]$/,/^workspace = true$/d' hook/Cargo.toml
 
+plant 'program without the shared lints' 'lint rules' 'cli/Cargo.toml lacks [lints]' \
+  sed -i '/^\[lints\]$/,/^workspace = true$/d' cli/Cargo.toml
+
 plant 'inner allow attribute' 'lint rules' 'hook/src/lib.rs has an inner allow attribute' \
   prepend hook/src/lib.rs '#![allow(clippy::unwrap_used, reason = "x")]'
 
 plant 'dependency in hook' 'dependencies' 'hook must have no dependencies, but has rusqlite' \
   append hook/Cargo.toml '[dependencies.rusqlite]
 version = "=0.44.0"'
+
+# The crate and its version, as the list has them now.
+listed=$(grep '^rusqlite ' dependencies.allow)
+
+plant 'crate missing from the list' 'dependencies' \
+  "$listed is used but not listed in dependencies.allow" \
+  sed -i '/^rusqlite /d' dependencies.allow
+
+plant 'listed crate that is not used' 'dependencies' \
+  'planted-crate 1.0.0 is listed in dependencies.allow but not used' \
+  append dependencies.allow 'planted-crate 1.0.0'
+
+plant 'dev-dependency' 'dependencies' \
+  'why-installed depends on rusqlite as a dev-dependency' \
+  add_dev_rusqlite
+
+plant 'default features on' 'dependencies' \
+  'why-installed depends on rusqlite with default features on' \
+  sed -i '/^rusqlite = /s/default-features = false/default-features = true/' cli/Cargo.toml
+
+plant 'version that is not exact' 'dependencies' \
+  'why-installed depends on rusqlite without an exact version' \
+  sed -i '/^rusqlite = /s/version = "=/version = "/' cli/Cargo.toml
 
 plant 'error discarded with let _' 'clippy' 'let_underscore_must_use' \
   append hook/src/lib.rs 'pub fn planted() {
