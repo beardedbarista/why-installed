@@ -9,7 +9,8 @@ set -euo pipefail
 export LC_ALL=C
 
 scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
-  kinds automatic broken-log short-write deleted-folder import)
+  kinds automatic broken-log short-write deleted-folder import
+  zone no-date hanging-date)
 
 # ---- on the host ----
 
@@ -104,6 +105,12 @@ log_lines() {
   sudo cat "$log" | wc -l
 }
 
+# read_fields LINE: sets version, time, offset, uid, folder and logged. A tab
+# would not do as the separator: `read` takes two of them for one.
+read_fields() {
+  IFS=$'\x1f' read -r version time offset uid folder logged <<<"${1//$'\t'/$'\x1f'}"
+}
+
 prepare() {
   quietly sudo apt-get update
   quietly sudo /work/scripts/hook.sh install
@@ -127,10 +134,10 @@ check_fake_ran() {
 # apt's log. SINCE is a time taken before the install.
 check_line() {
   local what=$1 number=$2 command=$3 since=$4
-  local line version time uid folder logged
-  line=$(sudo sed -n "${number}p" "$log")
-  IFS=$'\t' read -r version time uid folder logged <<<"$line"
-  same "$what: format version" 1 "$version"
+  local version time offset uid folder logged
+  read_fields "$(sudo sed -n "${number}p" "$log")"
+  same "$what: format version" 2 "$version"
+  same "$what: offset from UTC" 0 "$offset"
   same "$what: folder" /home/sam/web "$folder"
   same "$what: user ID is sam's" "$(id -u sam)" "$uid"
   same "$what: command" "$command" "$logged"
@@ -370,9 +377,9 @@ scenario_uninstall() {
 check_new_line() {
   local what=$1 before=$2 folder=$3 uid=$4 command=$5
   same "$what: lines added" 1 "$(($(log_lines) - before))"
-  local version time logged_uid logged_folder logged_command
-  IFS=$'\t' read -r version time logged_uid logged_folder logged_command \
-    <<<"$(sudo tail -n 1 "$log")"
+  local logged_uid logged_folder logged_command
+  IFS=$'\x1f' read -r _ _ _ logged_uid logged_folder logged_command \
+    <<<"$(sudo tail -n 1 "$log" | tr '\t' '\037')"
   # %b reads the escapes of the log format: \\ \t \n \xNN.
   if [[ $(printf '%b.' "$logged_folder") == "$folder." ]]; then
     pass "$what: folder reads back as ${folder@Q}"
@@ -624,6 +631,101 @@ scenario_import() {
   same 'from bash history: no folder and no user' \
     'shell_history|NULL|apt install bash gti|NULL' "$(saved bash)"
   same 'the typo is not saved' '' "$(saved gti)"
+}
+
+# check_zone WHAT PACKAGE OFFSET: the hook's line for the install of PACKAGE
+# records OFFSET, and an import under UTC finds its folder and exact time.
+check_zone() {
+  local what=$1 package=$2 want=$3
+  local version time offset uid folder logged start expected
+  read_fields "$(sudo grep "apt-get install -y $package\$" "$log")"
+  same "$what: offset in the hook's line" "$want" "$offset"
+  start=$(awk -v RS= -v want="Commandline: apt-get install -y $package" \
+    'index($0 "\n", "\n" want "\n") { entry = $0 } END { print entry }' "$history" |
+    sed -n 's/^Start-Date: //p')
+  expected=$(($(date -u -d "$start" +%s) - want))
+  if ((time <= expected && expected - time < 60)); then
+    pass "$what: apt's Start-Date less the offset is just after the hook's time"
+  else
+    fail "$what: apt wrote Start-Date in the same zone" "$time or a little more" "$expected"
+  fi
+  run_import env
+  same "$what: import under another zone exits" 0 "$status"
+  same "$what: folder and exact time" "/home/sam/web|$expected" \
+    "$(sqlite3 "$database" "SELECT folder, time FROM installs WHERE package = '$package'")"
+}
+
+# Installs made in zones other than the one they are imported in.
+scenario_zone() {
+  prepare
+  quietly sudo apt-get install -y sqlite3 tzdata
+  printf '' >/home/sam/.bash_history
+  echo "sam has no TZ, and with one set sudo gives root: $(TZ=XYZ-5:45 sudo printenv TZ || echo none)"
+
+  # A zone given to apt alone, spelled as POSIX rules. Its sign is reversed.
+  as_sam_in_web sudo env TZ=XYZ-5:45 apt-get install -y hello
+  check_zone 'TZ given to apt' hello 20700
+
+  # The zone of the computer, as most people have it.
+  sudo ln -sf /usr/share/zoneinfo/Pacific/Marquesas /etc/localtime
+  as_sam_in_web sudo apt-get install -y tree
+  sudo ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime
+  check_zone "the computer's zone" tree -34200
+}
+
+# replace_date BODY: puts a script where the hook looks for `date`. The real one
+# is kept as date.real, for this script's own use.
+replace_date() {
+  sudo mv /usr/bin/date /usr/bin/date.real
+  printf '#!/bin/sh\n%s\n' "$1" | sudo tee /usr/bin/date >/dev/null
+  sudo chmod 755 /usr/bin/date
+}
+
+# check_offsetless WHAT COMMAND: one line in the log, with an empty offset.
+check_offsetless() {
+  local version time offset uid folder logged
+  same "$1: lines in the hook log" 1 "$(log_lines)"
+  read_fields "$(sudo cat "$log")"
+  same "$1: version, offset, folder and command" "2||/home/sam/web|$2" \
+    "$version|$offset|$folder|$logged"
+}
+
+scenario_no-date() {
+  prepare
+  sudo mv /usr/bin/date /usr/bin/date.real
+  check_install 'date missing' hello
+  check_offsetless 'date missing' 'apt-get install -y hello'
+
+  # What the hook gives `date`, seen by a `date` that writes it down.
+  sudo truncate -s 0 "$log"
+  printf '#!/bin/sh\n%s\n' 'env >/tmp/date-env; echo "$@" >/tmp/date-args; echo +0100 >&2; exit 1' |
+    sudo tee /usr/bin/date >/dev/null
+  sudo chmod 755 /usr/bin/date
+  as_sam_in_web sudo env TZ=XYZ-5:45 apt-get install -y tree
+  check_offsetless 'date failing' 'apt-get install -y tree'
+  same 'date is asked for the offset' '+%z' "$(cat /tmp/date-args)"
+  # The shell that runs the script adds PWD itself.
+  same 'date gets LC_ALL and TZ alone' 'LC_ALL=C TZ=XYZ-5:45' \
+    "$(grep -v '^PWD=' /tmp/date-env | sort | paste -sd ' ')"
+}
+
+scenario_hanging-date() {
+  prepare
+  replace_date 'exec sleep 60'
+  local from took
+  from=$(date.real +%s)
+  check_install 'date hanging' hello
+  took=$(($(date.real +%s) - from))
+  if ((took < 30)); then
+    pass "a date that hangs for 60 s: the install took $took s"
+  else
+    fail 'a hanging date is stopped' 'an install of less than 30 s' "$took s"
+  fi
+  local process left=0
+  for process in /proc/[0-9]*; do
+    [[ $(tr '\0' ' ' <"$process/cmdline" 2>/dev/null) != 'sleep 60 ' ]] || left=$((left + 1))
+  done
+  same 'the hanging date is left running (processes)' 0 "$left"
 }
 
 case "${1-}" in

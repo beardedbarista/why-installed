@@ -1,20 +1,25 @@
 //! The program apt runs before it installs. It must always exit 0.
 //!
-//! It appends one line to the log, or nothing if any fact in it is missing. It
-//! reports no failure: nothing it could do about one is worth disturbing apt.
+//! It appends one line to the log, or nothing if a fact in it is missing. Only
+//! the offset from UTC may be left empty. It reports no failure: nothing it
+//! could do about one is worth disturbing apt.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, Write};
 use std::os::unix::fs::MetadataExt;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hook::HookLine;
+use hook::{HookLine, MAX_OFFSET};
 
 mod process;
 
 /// Created by `scripts/hook.sh`, never by the hook.
 const LOG: &str = "/var/log/why-installed/hook.log";
+
+/// Says which time zone apt is in.
+const DATE: &str = "/usr/bin/date";
 
 fn main() {
     // `None` means nothing was recorded. The exit code is 0 either way.
@@ -30,6 +35,7 @@ fn record() -> Option<()> {
     let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let line = HookLine {
         time: i64::try_from(since_1970.as_secs()).ok()?,
+        offset: utc_offset(DATE, std::env::var_os("TZ").as_deref()),
         uid: user_id(std::env::var_os("SUDO_UID").as_deref())?,
         folder: process::folder_name(apt.folder),
         command: apt.command,
@@ -45,6 +51,45 @@ fn record() -> Option<()> {
     // different command, so take it out rather than finish it.
     cut_back(&mut log, written);
     None
+}
+
+/// How far ahead of UTC local time is, in seconds, in the zone that `tz` names,
+/// or the computer's zone without it. Apt gives the hook its own environment, so
+/// with its `TZ` this is the zone apt logs in. `None` if `program` does not say.
+fn utc_offset(program: &str, tz: Option<&OsStr>) -> Option<i32> {
+    let mut date = Command::new(program);
+    date.arg("+%z").env_clear().env("LC_ALL", "C");
+    if let Some(tz) = tz {
+        date.env("TZ", tz);
+    }
+    // This takes what it prints, so none of it reaches apt.
+    let output = date.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_offset(&output.stdout)
+}
+
+/// Reads `+hhmm` or `-hhmm`, as `date +%z` prints it.
+fn parse_offset(printed: &[u8]) -> Option<i32> {
+    let printed = printed.strip_suffix(b"\n").unwrap_or(printed);
+    let (&sign, digits) = printed.split_first()?;
+    if digits.len() != 4 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number: i32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    let (hours, minutes) = (number / 100, number % 100);
+    let seconds = hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?;
+    if minutes >= 60 || seconds > MAX_OFFSET {
+        return None;
+    }
+    match sign {
+        b'+' => Some(seconds),
+        b'-' => seconds.checked_neg(),
+        _ => None,
+    }
 }
 
 /// Removes the `written` bytes that the last write to `log` appended, unless
@@ -79,7 +124,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    use super::{cut_back, user_id};
+    use super::{DATE, cut_back, parse_offset, user_id, utc_offset};
 
     /// A log holding one old line, and a handle on it that appends.
     fn log(name: &str) -> (PathBuf, File) {
@@ -113,6 +158,72 @@ mod tests {
         assert_eq!(cut_back(&mut log, 3), None);
         assert_eq!(std::fs::read(&path).unwrap(), b"old\nparother\n");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_an_offset() {
+        for (printed, seconds) in [
+            ("+0000\n", 0),
+            ("-0000\n", 0),
+            ("+0530\n", 19_800),
+            ("+0545\n", 20_700),
+            ("-0500\n", -18_000),
+            ("+1400\n", 50_400),
+            ("-1100\n", -39_600),
+            ("+0059", 3_540),
+            ("+2400\n", 86_400),
+        ] {
+            assert_eq!(
+                parse_offset(printed.as_bytes()),
+                Some(seconds),
+                "{printed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_no_other_offset() {
+        for printed in [
+            "",
+            "\n",
+            "0000\n",
+            "+000\n",
+            "+00000\n",
+            "+00:00\n",
+            " +0000\n",
+            "+0000 \n",
+            "+0000\n\n",
+            "+0060\n",
+            "+0099\n",
+            "+-100\n",
+            "++100\n",
+            "+1a00\n",
+            "UTC\n",
+            "+2401\n",
+            "-9900\n",
+            "+%z\n",
+            "+0000\n+0000\n",
+        ] {
+            assert_eq!(parse_offset(printed.as_bytes()), None, "{printed:?}");
+        }
+    }
+
+    /// The image has no time zone files, so the zones are spelled out. The sign
+    /// of a POSIX rule is the opposite of the offset's.
+    #[test]
+    fn asks_date_in_the_zone_it_was_given() {
+        for (tz, seconds) in [("XYZ-5:45", 20_700), ("XYZ11", -39_600), ("UTC0", 0)] {
+            let offset = utc_offset(DATE, Some(OsStr::new(tz)));
+            assert_eq!(offset, Some(seconds), "{tz}");
+        }
+    }
+
+    #[test]
+    fn has_no_offset_if_date_does_not_say() {
+        // Missing, failing, and printing something else.
+        for program in ["/no/such/date", "/bin/false", "/bin/echo", "/bin/true"] {
+            assert_eq!(utc_offset(program, None), None, "{program}");
+        }
     }
 
     #[test]

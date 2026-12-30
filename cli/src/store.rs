@@ -211,6 +211,27 @@ impl Store {
             .map_err(|cause| self.failed(cause))
     }
 
+    /// Reads local time, of the same shape as for [`Store::to_epoch`], as if it
+    /// were UTC, so that clock readings can be compared and offsets taken off.
+    /// `None` if it is not a time of that shape.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn read_as_utc(&self, local: &str) -> Result<Option<i64>, Error> {
+        self.connection
+            .query_row(
+                "SELECT iif(
+                     length(?1) = 19 AND datetime(unixepoch(?1), 'unixepoch') = ?1,
+                     unixepoch(?1),
+                     NULL
+                 )",
+                [local],
+                |row| row.get(0),
+            )
+            .map_err(|cause| self.failed(cause))
+    }
+
     /// Turns seconds since 1970 into local time, as `2026-03-14 10:20`.
     ///
     /// # Errors
@@ -1075,6 +1096,26 @@ mod tests {
             "-0001-01-01 12:00:00",
         ] {
             assert_eq!(store.to_epoch(text).unwrap(), None, "{text:?}");
+        }
+    }
+
+    /// What another computer would have shown, whatever this one's zone is.
+    #[test]
+    fn reads_a_time_as_utc() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        let as_utc = |text: &str| store.read_as_utc(text).unwrap();
+        assert_eq!(as_utc("1970-01-01 00:16:40"), Some(1_000));
+        // A time that New York's clocks skip.
+        assert_eq!(as_utc("2026-03-08 02:30:00"), Some(1_772_937_000));
+        for text in [
+            "now",
+            "2460000",
+            "2026-02-30 10:20:30",
+            "2026-03-14 10:20",
+            "",
+        ] {
+            assert_eq!(as_utc(text), None, "{text:?}");
         }
     }
 

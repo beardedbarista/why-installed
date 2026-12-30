@@ -6,10 +6,18 @@ use hook::HookLine;
 fn line(time: i64, uid: u32, folder: &[u8], command: &[u8]) -> HookLine {
     HookLine {
         time,
+        offset: None,
         uid,
         folder: folder.to_vec(),
         command: command.to_vec(),
     }
+}
+
+/// A version 2 line with no offset, made of these four fields, exactly as given.
+fn written_as(time: &[u8], uid: &[u8], folder: &[u8], command: &[u8]) -> Vec<u8> {
+    let mut bytes = [&b"2"[..], time, b"", uid, folder, command].join(&b'\t');
+    bytes.push(b'\n');
+    bytes
 }
 
 /// A version 1 line made of these four fields, exactly as given.
@@ -36,7 +44,7 @@ fn assert_round_trips(original: &HookLine) {
     let body = encoded.strip_suffix(b"\n").unwrap_or_default();
     assert!(encoded.ends_with(b"\n"), "no final newline: {shown}");
     assert!(!body.contains(&b'\n'), "a second newline: {shown}");
-    assert_eq!(body.split(|&byte| byte == b'\t').count(), 5, "{shown}");
+    assert_eq!(body.split(|&byte| byte == b'\t').count(), 6, "{shown}");
     assert!(std::str::from_utf8(body).is_ok(), "not UTF-8: {shown}");
     assert_eq!(HookLine::decode(&encoded).as_ref(), Ok(original), "{shown}");
     assert_eq!(HookLine::decode(body).as_ref(), Ok(original), "{shown}");
@@ -95,7 +103,7 @@ fn round_trips_the_smallest_and_largest_numbers() {
     }
     assert_eq!(
         line(i64::MIN, u32::MAX, b"", b"").encode(),
-        b"1\t-9223372036854775808\t4294967295\t\t\n"
+        b"2\t-9223372036854775808\t\t4294967295\t\t\n"
     );
 }
 
@@ -113,7 +121,7 @@ fn writes_hexadecimal_only_for_bytes_that_are_not_utf8() {
     for (field, written) in cases {
         assert_eq!(
             line(0, 0, field, field).encode(),
-            raw(b"0", b"0", written, written),
+            written_as(b"0", b"0", written, written),
             "field: {}",
             field.escape_ascii()
         );
@@ -131,7 +139,7 @@ fn rejects_a_wrong_version_or_field_count() {
         (b"10\t1\t2\t/a\tb\n", UnknownVersion),
         (b"1 \t1\t2\t/a\tb\n", UnknownVersion),
         (b"\xef\xbb\xbf1\t1\t2\t/a\tb\n", UnknownVersion),
-        (b"2\t\xff\\q\n\n\t\t\t\t\t\t", UnknownVersion),
+        (b"3\t\xff\\q\n\n\t\t\t\t\t\t", UnknownVersion),
         (b"1", MissingField),
         (b"1\n", MissingField),
         (b"1\t", MissingField),
