@@ -1,0 +1,376 @@
+# why-installed: design
+
+**Date:** 2026-12-29
+**Status:** Approved 2026-12-29 (revision 2: adds Docker and rules borrowed from Paranoid TypeScript)
+**Language:** Rust (edition 2024, 1.99.1, supplied by Docker)
+
+Items marked **(call)** were decided by the author of this document, not by the
+project owner. They are the ones to check while reading.
+
+## 1. Purpose
+
+`why-installed` is a command-line tool for Ubuntu that remembers why each apt
+package was installed: when, from which project folder, with which command, and
+an optional note. It turns that record into a short, commented package list for
+setting up a new machine.
+
+It is a portfolio project and a tool for the owner's next machine **(call:
+inferred, not stated)**.
+
+### Goals
+
+- Answer "why is this here?" from recorded facts.
+- Recover as much of the past as the machine still holds.
+- Export only the packages the owner chose, with reasons.
+- Use as few outside packages as possible.
+
+### Non-goals
+
+- Explaining dependency chains. That is the job of `apt why`.
+- Guessing reasons. There is no AI component.
+- Snap, pipx, npm, Ansible export and unused-package suggestions. These come
+  after the MVP.
+
+### It has failed if
+
+- It ever breaks, blocks or noticeably slows an apt install.
+- It ever shows a guess or a default value as a fact.
+- An exported list fails to install because of a package it should have flagged.
+
+## 2. What the owner's machine shows
+
+Measured on 2026-12-29, on Ubuntu 24.04.5 with apt 2.8.4.
+
+| Finding | Effect on the design |
+|---|---|
+| 282 packages are marked manual, but 239 came with the original Ubuntu install | Export must subtract the original install, leaving 43 |
+| The apt logs explain 4 of those 43 | Logs alone are not enough |
+| Bash history names 30 of the other 39, without dates | Read it too, and show the missing facts as unknown |
+| Apt logs are deleted after about 12 months | Copy them into the database on import |
+| Apt runs hooks from `/tmp` | The hook must read the folder from a parent process |
+| 17 of the 43 are not in Ubuntu's own repositories | Export must separate them |
+| `apt why` does not exist in apt 2.8.4 | Use it only where it is available |
+
+## 3. Approaches considered
+
+**Language.** Go and Rust were compared. In a throwaway test of the hook, Rust
+took 3.5 ms and Go 6.0 ms per run, of which about 2 ms is process startup. Go is
+simpler to build and has a broader standard library. Rust was **chosen by the
+owner** for speed and for compiler-enforced handling of missing values and
+errors.
+
+**What the hook records.**
+
+1. *Context only (chosen).* The hook saves time, user, folder and command. The
+   package names come later from apt's own log. The part that runs as root stays
+   very small.
+2. *Context and packages.* This needs no matching step, but root code would have
+   to parse apt's package data.
+3. *The hook writes to SQLite directly.* Simplest to query, but it puts a
+   database library in a root process and makes notes need `sudo`.
+
+**Storage.** SQLite is in the original idea and is kept. A plain text file would
+remove the only outside package, at the cost of writing our own queries,
+duplicate handling and time-zone conversion.
+
+## 4. How it fits together
+
+```
+ sudo apt install X
+        |
+        v
+ hook (root) ------> /var/log/why-installed/hook.log
+                                  |
+ /var/log/apt/history.log* -------+--> import --> why.db --> why
+ ~/.bash_history -----------------+        (your home folder)  --> export
+```
+
+A Cargo workspace with two packages:
+
+| Package | Runs as | Outside packages |
+|---|---|---|
+| `hook` | root | None. Standard library only. |
+| `cli` (program name `why-installed`) | normal user | `rusqlite` only |
+
+The log line format is written and read by one small library inside `hook`, which
+`cli` also uses. The two sides therefore cannot drift apart.
+
+The project gets its own git repository in this folder, as promptprobe has
+**(call)**.
+
+## 5. Outside packages
+
+The rule: **one direct dependency, `rusqlite`.** Adding another needs the owner's
+approval and a written reason.
+
+It is used with default features off and `bundled` on, so users need no SQLite
+installed. That brings in 11 crates in total: 6 in the finished program and 5
+used only while building.
+
+| Need | Usual package | What we do instead |
+|---|---|---|
+| Command-line parsing | `clap` | Match on `std::env::args_os` |
+| Dates and time zones | `chrono` | Store seconds since 1970; let SQLite convert to and from local time |
+| Reading `.gz` logs | `flate2` | Run `gzip -dc`, which every Ubuntu system has |
+| Log line format | `serde` | Tab-separated text |
+| Error types | `anyhow`, `thiserror` | One error enum per package |
+| Random test input | `proptest` | A small seeded generator in the tests |
+
+A first build takes about 47 seconds on the owner's machine because it compiles
+SQLite. Later builds reuse that work.
+
+## 6. The hook
+
+**When it runs.** Apt's `DPkg::Pre-Invoke`, which fires before apt writes the
+`Start-Date` of the matching log entry.
+
+**What it does.**
+
+1. Walk up the parent processes using `/proc`.
+2. Find `apt`, `apt-get` or `aptitude`. Follow the unbroken run of such
+   processes to the topmost one, because the lower one has moved to `/tmp`.
+3. If none is found, write nothing. This covers automatic updates and the
+   graphical software centre, which have no meaningful folder.
+4. Append one line: format version, time, user ID, folder, command.
+
+The user ID comes from `SUDO_UID`, or the process owner if that is not set.
+Backslashes, tabs, newlines and bytes that are not valid UTF-8 are escaped. The
+line is written with a single append.
+
+**It must never affect apt.** The configured command checks that the hook exists,
+stops it after 2 seconds, discards its output and always reports success:
+
+```
+DPkg::Pre-Invoke {"[ ! -x H ] || timeout 2 H >/dev/null 2>&1 || true";};
+```
+
+(`H` stands for `/usr/local/lib/why-installed/hook`.)
+
+**Installing it.** `sudo scripts/hook.sh install` copies the program, creates the
+log and adds `/etc/apt/apt.conf.d/90why-installed`. `uninstall` removes the
+program and the configuration but keeps the log.
+
+**Privacy.** The log holds folder names, so it is readable only by root and the
+`adm` group. The owner is already in that group.
+
+## 7. Import
+
+`why-installed import` reads three sources and can be run repeatedly without
+creating duplicates.
+
+| Source | Gives | Never gives |
+|---|---|---|
+| Apt history logs | Time, command, user, packages, whether each was automatic | Folder |
+| Hook log | Folder | Packages |
+| `~/.bash_history` | Command, package names, and time only if bash saved it | Folder |
+
+**Matching the hook to the apt log.** For each apt entry, take the most recent
+unused hook line that has the same command and user and is not later than the
+entry's start time. If there is none, the folder is unknown.
+
+Apt removes quotes from the command it logs and cuts long ones short, at no less
+than 100 bytes. So "same command" means equal once quotes and line breaks are
+removed from both, or, when the logged command is at least 100 bytes long, that the
+hook's command starts with it.
+
+**Bash history rules.**
+
+- Keep only `apt install` and `apt-get install` commands, with or without
+  `sudo`. Nothing else is stored, printed or logged.
+- Handle options, several commands on one line, and `name=version`,
+  `name/release` and `name:arch`.
+- Skip variables, wildcards and file paths.
+- Keep a name only if that package is installed now, which drops typos.
+- Use it only for packages the apt logs do not explain.
+
+**Bad input.** A malformed entry is skipped and counted, and the count is shown at
+the end. A missing or unreadable source produces a warning, not a failure.
+
+`why` and `export` first refresh from the apt and hook logs. Bash history is read
+only when the owner runs `import` **(call)**.
+
+## 8. Stored data
+
+SQLite at `$XDG_DATA_HOME/why-installed/why.db`, or under `~/.local/share` if
+that is not set. The folder is private to the user. The tool refuses to run as
+root, so it cannot create a second database by accident **(call)**.
+
+- **installs:** package, architecture, version, time, command, folder, user,
+  automatic or chosen, and source.
+- **notes:** package, text, time written. One note per package.
+
+The source is required and limited to known values by the database itself. Time,
+command, folder and user may be empty, which always means unknown. In Rust these
+are `Option` values, so the code has to handle the unknown case.
+
+## 9. Commands
+
+```
+why-installed import
+why-installed why [PACKAGE] [--note TEXT]
+why-installed export [--output FILE]
+```
+
+### why
+
+```
+$ why-installed why terraform
+terraform: installed 2026-03-14 10:20
+  command: apt install terraform
+  folder:  unknown
+  source:  apt log
+No note yet. Why did you install it? >
+```
+
+- It shows the latest install and says how many earlier ones exist.
+- It asks for a note only when none exists and a person is at the terminal.
+  Pressing Enter skips it.
+- `--note TEXT` adds or replaces a note without asking.
+- For an automatic package it says "came along with" and gives the command that
+  brought it in. It adds the output of `apt why` if that command works.
+- With no package name, it prints the whole history, oldest first, with undated
+  entries at the end. This is the "diary" from the original idea **(call)**.
+
+### export
+
+```
+# 2026-01-20 | apt install cups printer-driver-cups-pdf | folder unknown
+# Note: office printer
+printer-driver-cups-pdf
+
+# Not in Ubuntu's repositories. Add the source first.
+# terraform (https://apt.releases.hashicorp.com)
+# example-editor (no repository known)
+```
+
+- **Included:** packages from `apt-mark showmanual`, minus those in
+  `/var/log/installer/initial-status.gz`. If that file is missing, include them
+  all and say so at the top.
+- **Active lines:** packages for which some version comes from a repository that
+  `apt-cache policy` labels `o=Ubuntu`. Everything else is commented out with
+  its address, if known.
+- **Safety:** notes and commands are flattened to one line, so text in a note can
+  never become a package to install.
+- **Use:** `grep -v '^#' packages.txt | xargs sudo apt-get install -y`
+
+### Exit codes
+
+`0` success, `1` no record for that package, `2` failure.
+
+## 10. Standards and enforcement
+
+A rule that a tool can check belongs in a tool. Written guidance is only for
+matters of judgement.
+
+| Layer | File | Covers |
+|---|---|---|
+| Compiler and Clippy | `Cargo.toml`, `clippy.toml` | Safety and correctness |
+| Formatting | `cargo fmt`, default settings | Style |
+| Dependencies | `dependencies.allow`, `scripts/check-deps.sh` | The rule in section 5 |
+| Rule coverage | `scripts/check-lints.sh` | Both packages opt in to the shared lints; Cargo silently skips one that does not |
+| Single command | `make check` | Runs everything above, plus tests, in Docker |
+| Claude Code | `.claude/settings.json` | A Stop hook runs `make check` before AI work can finish |
+| CI | `.github/workflows/check.yml` | Runs `make check`, the install tests and a scan for known vulnerabilities |
+| Judgement | `CLAUDE.md` in this folder | Scope, naming, what "unknown" means |
+
+**Build errors, not warnings:**
+
+- unsafe code
+- ignored errors, including those discarded with `let _ =`
+- `unwrap`, `expect`, `panic!`, unchecked indexing and unchecked string slicing,
+  outside tests
+- arithmetic that can overflow, and `as` conversions, which can lose a value
+- replacing an error without keeping its cause
+- catch-all `_` arms when matching our own enums
+- `println!` and `print!`, which crash when output is piped to a closed program
+- Clippy's `pedantic` group
+
+Release builds also turn on `overflow-checks`, because by default they wrap to a
+wrong number without any error.
+
+An exception needs `#[expect(lint, reason = "...")]` on the smallest possible
+scope. The compiler then reports exceptions that are no longer needed.
+
+**Proving the checks work.** For each check, a script plants a bug in a copy of the
+project and confirms that the check fails for the expected reason. It runs in CI
+and whenever a check changes, not on every `make check` **(call)**.
+
+**Keeping it current.** When a mistake appears in review, fix it, then add a lint
+or a test that would have caught it. Add a line to `CLAUDE.md` only if neither is
+possible. Remove rules that no longer prevent anything.
+
+**Source.** The stricter lints, the coverage check, `overflow-checks` and planted
+bugs come from
+[Paranoid TypeScript](https://github.com/odclcslkrpb5k/paranoid-typescript) and its
+Rust appendix, read at commit `8eb1e4a`. `CLAUDE.md` links to that commit, credits
+it, and lists where this project differs:
+
+- its own checking tools, `cargo-nextest` and `proptest` are not used, to keep
+  outside packages to a minimum
+- fuzzing on a nightly compiler is replaced by the seeded random tests
+
+Other references: the Clippy lint list, the Rust API Guidelines, the Rust Style
+Guide, and the ANSSI secure Rust guide.
+
+## 11. Docker and testing
+
+Docker is the only thing a contributor needs to install. Rust on the host is not
+used, so everyone and CI get the same compiler.
+
+| Command | What runs | Network |
+|---|---|---|
+| `make check` | Format, lints, dependency rules, tests | None |
+| `make test-install` | Real apt installs in fresh Ubuntu containers | Yes, for apt |
+| `make build` | The two finished programs, copied to `dist/` | None |
+
+- **Base image:** `ubuntu:24.04` with the Rust toolchain added. The official Rust
+  image is Debian-based, and a program built against a newer system library may
+  not start on Ubuntu 24.04.
+- **Pinning:** base images by digest, Rust by exact version, and crates by
+  `Cargo.lock` with `--locked`.
+- **Dependencies** are downloaded while the image is built, which is why checks can
+  run without a network.
+- **No Docker socket** is mounted into any container, and none runs privileged.
+- The finished tool itself does **not** run in Docker. It has to see the host's apt.
+
+Code is written test-first.
+
+- **Parsers:** sample logs with invented names, plus seeded random input that must
+  never crash them.
+- **Hook log format:** whatever is written must read back identically, including
+  odd folder names.
+- **Import:** running it twice gives the same database.
+- **Unknown values:** a test for each fact that can be missing.
+- **Export:** a note containing a newline and a package name stays a comment.
+- **Hook safety (install test):** apt still succeeds when the hook is missing,
+  crashes or hangs.
+- **Full circle (install test):** install a package from a project folder, check
+  that `why` reports that folder, export, then rebuild a clean container from the
+  list and compare.
+
+**Before building starts:** Docker currently needs `sudo` on the owner's machine,
+so the Stop hook could not run the checks. The owner needs to enable Docker for
+their normal user. Rootless mode is preferred over the `docker` group, because
+that group gives root-level access to every program the user runs, AI agents
+included.
+
+**Proof of work:** the rebuild test and a terminal recording made on the owner's
+machine.
+
+## 12. Not yet verified
+
+- The hook has not run during a real package install. Its folder lookup was
+  tested through apt's `update` hooks, which also start in `/tmp`.
+- The order of the hook and the log entry was read from apt 2.8.0 source code, not
+  observed on 2.8.4.
+- `apt why` on Ubuntu 26.04 has not been tried.
+
+- The check image has not been built. Whether Rust 1.99.1 builds everything on the
+  Ubuntu 24.04 base is untested.
+
+The first install test should settle the first two before the import code is built
+on them.
+
+## 13. Left to the builder
+
+Module layout, exact table definitions, message wording, and test fixture design.
