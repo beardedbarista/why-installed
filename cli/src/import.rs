@@ -10,8 +10,9 @@ use hook::HookLine;
 
 use crate::apt_log::{self, Entry};
 use crate::error::Error;
+use crate::shell_history::{self, Typed};
 use crate::store::{Install, Source, Store};
-use crate::{shell_history, system};
+use crate::system;
 
 /// Where the sources and the database are.
 pub struct Paths {
@@ -274,10 +275,27 @@ pub fn import_all(
         }
     };
     let explained = store.logged_packages()?;
+    let installs = typed_installs(shell_history::parse(&text), installed, &explained);
+    report.added = report.added.saturating_add(store.save(&installs)?);
+    Ok(report)
+}
+
+/// A row for each package that was typed, is installed and apt does not explain.
+fn typed_installs(
+    history: Vec<Typed>,
+    installed: &BTreeSet<String>,
+    explained: &BTreeSet<String>,
+) -> Vec<Install> {
     let mut installs = Vec::new();
-    for typed in shell_history::parse(&text) {
+    for typed in history {
+        // A name typed twice is one install. Each row holds the whole command,
+        // so repeats would also cost memory with the square of its length.
+        let mut named = BTreeSet::new();
         for package in typed.packages {
-            if installed.contains(&package) && !explained.contains(&package) {
+            if installed.contains(&package)
+                && !explained.contains(&package)
+                && named.insert(package.clone())
+            {
                 installs.push(Install {
                     package,
                     arch: None,
@@ -294,8 +312,7 @@ pub fn import_all(
             }
         }
     }
-    report.added = report.added.saturating_add(store.save(&installs)?);
-    Ok(report)
+    installs
 }
 
 /// The rows of one apt entry.
@@ -422,9 +439,12 @@ mod tests {
 
     use hook::HookLine;
 
-    use super::{Clocks, Matched, Paths, Report, import_all, match_folders, refresh};
+    use super::{
+        Clocks, Matched, Paths, Report, import_all, match_folders, refresh, typed_installs,
+    };
     use crate::apt_log::Entry;
     use crate::scratch::Scratch;
+    use crate::shell_history::Typed;
     use crate::store::{Install, Source, Store};
 
     fn entry(uid: Option<u32>, command: Option<&str>) -> Entry {
@@ -1108,6 +1128,30 @@ mod tests {
         assert_eq!(
             folder_after_an_upgrade(&[first, second]),
             some("/home/sam/b")
+        );
+    }
+
+    #[test]
+    fn makes_one_row_of_a_name_repeated_in_a_command() {
+        let typed = |time: i64| Typed {
+            time: Some(time),
+            command: "apt install jq sl jq jq".to_string(),
+            packages: ["jq", "sl", "jq", "jq"].map(String::from).to_vec(),
+        };
+        let installed = names(&["jq", "sl"]);
+        let rows = typed_installs(vec![typed(1), typed(2)], &installed, &names(&[]));
+        let rows: Vec<(&str, Option<i64>)> = rows
+            .iter()
+            .map(|row| (row.package.as_str(), row.time))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("jq", Some(1)),
+                ("sl", Some(1)),
+                ("jq", Some(2)),
+                ("sl", Some(2))
+            ]
         );
     }
 
