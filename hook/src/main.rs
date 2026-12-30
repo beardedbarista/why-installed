@@ -48,7 +48,11 @@ fn record() -> Option<()> {
     let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let line = HookLine {
         time: i64::try_from(since_1970.as_secs()).ok()?,
-        offset: utc_offset(DATE, std::env::var_os("TZ").as_deref()),
+        offset: utc_offset(
+            DATE,
+            std::env::var_os("TZ").as_deref(),
+            std::env::var_os("TZDIR").as_deref(),
+        ),
         uid: user_id(std::env::var_os("SUDO_UID").as_deref())?,
         folder: process::folder_name(apt.folder),
         command: apt.command,
@@ -66,15 +70,25 @@ fn record() -> Option<()> {
     None
 }
 
-/// How far ahead of UTC local time is, in seconds, in the zone that `tz` names,
-/// or the computer's zone without it. Apt gives the hook its own environment, so
-/// with its `TZ` this is the zone apt logs in. `None` if `program` does not say.
-fn utc_offset(program: &str, tz: Option<&OsStr>) -> Option<i32> {
+/// `date +%z`, with nothing in its environment but what says which zone apt is
+/// in.
+fn date_command(program: &str, tz: Option<&OsStr>, tzdir: Option<&OsStr>) -> Command {
     let mut date = Command::new(program);
     date.arg("+%z").env_clear().env("LC_ALL", "C");
     if let Some(tz) = tz {
         date.env("TZ", tz);
     }
+    if let Some(tzdir) = tzdir {
+        date.env("TZDIR", tzdir);
+    }
+    date
+}
+
+/// How far ahead of UTC local time is, in seconds, in the zone that `tz` names,
+/// or the computer's zone without it. Apt gives the hook its own environment, so
+/// with its `TZ` this is the zone apt logs in. `None` if `program` does not say.
+fn utc_offset(program: &str, tz: Option<&OsStr>, tzdir: Option<&OsStr>) -> Option<i32> {
+    let mut date = date_command(program, tz, tzdir);
     parse_offset(&output_within(&mut date, DATE_LIMIT)?)
 }
 
@@ -174,7 +188,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{DATE, cut_back, output_within, parse_offset, user_id, utc_offset};
+    use super::{DATE, cut_back, date_command, output_within, parse_offset, user_id, utc_offset};
 
     /// A log holding one old line, and a handle on it that appends.
     fn log(name: &str) -> (PathBuf, File) {
@@ -263,16 +277,35 @@ mod tests {
     #[test]
     fn asks_date_in_the_zone_it_was_given() {
         for (tz, seconds) in [("XYZ-5:45", 20_700), ("XYZ11", -39_600), ("UTC0", 0)] {
-            let offset = utc_offset(DATE, Some(OsStr::new(tz)));
+            let offset = utc_offset(DATE, Some(OsStr::new(tz)), None);
             assert_eq!(offset, Some(seconds), "{tz}");
         }
+    }
+
+    /// Apt's own time functions use both, so `date` must see them.
+    #[test]
+    fn gives_date_the_zone_and_its_folder() {
+        let given = |tz: Option<&str>, tzdir: Option<&str>| {
+            let date = date_command(DATE, tz.map(OsStr::new), tzdir.map(OsStr::new));
+            let mut given: Vec<String> = date
+                .get_envs()
+                .map(|(name, value)| format!("{name:?}={value:?}"))
+                .collect();
+            given.sort();
+            given.join(" ")
+        };
+        assert_eq!(given(None, None), r#""LC_ALL"=Some("C")"#);
+        assert_eq!(
+            given(Some("Zone"), Some("/zones")),
+            r#""LC_ALL"=Some("C") "TZ"=Some("Zone") "TZDIR"=Some("/zones")"#
+        );
     }
 
     #[test]
     fn has_no_offset_if_date_does_not_say() {
         // Missing, failing, and printing something else.
         for program in ["/no/such/date", "/bin/false", "/bin/echo", "/bin/true"] {
-            assert_eq!(utc_offset(program, None), None, "{program}");
+            assert_eq!(utc_offset(program, None, None), None, "{program}");
         }
     }
 

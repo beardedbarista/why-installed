@@ -702,11 +702,11 @@ scenario_no-date() {
   printf '#!/bin/sh\n%s\n' 'env >/tmp/date-env; echo "$@" >/tmp/date-args; echo +0100 >&2; exit 1' |
     sudo tee /usr/bin/date >/dev/null
   sudo chmod 755 /usr/bin/date
-  as_sam_in_web sudo env TZ=XYZ-5:45 apt-get install -y tree
+  as_sam_in_web sudo env TZ=XYZ-5:45 TZDIR=/tmp/zones apt-get install -y tree
   check_offsetless 'date failing' 'apt-get install -y tree'
   same 'date is asked for the offset' '+%z' "$(cat /tmp/date-args)"
   # The shell that runs the script adds PWD itself.
-  same 'date gets LC_ALL and TZ alone' 'LC_ALL=C TZ=XYZ-5:45' \
+  same 'date gets LC_ALL, TZ and TZDIR alone' 'LC_ALL=C TZ=XYZ-5:45 TZDIR=/tmp/zones' \
     "$(grep -v '^PWD=' /tmp/date-env | sort | paste -sd ' ')"
 }
 
