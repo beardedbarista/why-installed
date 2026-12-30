@@ -38,12 +38,17 @@ pub fn read_maybe_gzip(path: &Path) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// The states of a package that is installed. One that waits for triggers, its
+/// own or another's, is.
+const INSTALLED: &[&str] = &["installed", "triggers-awaited", "triggers-pending"];
+
 /// The packages `dpkg-query` lists as installed, from lines of state and name.
 fn installed_names(listing: &str) -> BTreeSet<String> {
     listing
         .lines()
-        .filter_map(|line| line.strip_prefix("installed\t"))
-        .map(str::to_string)
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(state, _)| INSTALLED.contains(state))
+        .map(|(_, name)| name.to_string())
         .collect()
 }
 
@@ -85,10 +90,14 @@ mod tests {
                        config-files\tremoved\n\
                        not-installed\tnever\n\
                        half-installed\tbroken\n\
+                       half-configured\tunfinished\n\
+                       unpacked\traw\n\
+                       triggers-awaited\tawaiting\n\
+                       triggers-pending\tpending\n\
                        installed\tlibexample\n\
                        installed\tlibexample\n";
         let names: Vec<String> = installed_names(listing).into_iter().collect();
-        assert_eq!(names, ["libexample", "ripgrep"]);
+        assert_eq!(names, ["awaiting", "libexample", "pending", "ripgrep"]);
     }
 
     /// The test image is a real Ubuntu, so dpkg has something to say.
