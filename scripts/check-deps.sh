@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The dependency rule: `hook` has no dependencies, `why-installed` uses only
-# `rusqlite` and `hook`, and dependencies.allow lists every outside crate.
+# The dependency rule: `hook` has no dependencies; `why-installed` uses only
+# `hook`, by path, and `rusqlite`, at an exact version from crates.io with
+# default features off and only `bundled` on; and dependencies.allow lists every
+# outside crate.
 set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -13,16 +15,42 @@ fail() {
 
 # First what the manifests declare. This needs no lock file, so a new dependency
 # is named here even before Cargo.lock lists it. It covers dev, build, optional
-# and platform-specific dependencies.
+# and platform-specific dependencies, and features that a package's own
+# [features] table turns on in rusqlite.
 metadata=$(cargo metadata --no-deps --offline --format-version 1)
-declared=$(jq -r '.packages[] | .name as $package | .dependencies[] | "\($package) \(.name)"' <<<"$metadata")
-while read -r package dependency; do
-  case "$package $dependency" in
-    ' ' | 'why-installed rusqlite' | 'why-installed hook') ;;
-    'hook '*) fail "hook must have no dependencies, but has $dependency" ;;
-    *) fail "$package must not depend on $dependency" ;;
-  esac
-done <<<"$declared"
+problems=$(jq -r '
+  (.workspace_root + "/hook") as $hook
+  | .packages[] | .name as $package
+  | (.dependencies[]
+      | "\($package) depends on \(.name)" as $on
+      | if $package == "hook" then
+          "hook must have no dependencies, but has \(.name)"
+        elif $package != "why-installed" or (.name != "hook" and .name != "rusqlite") then
+          "\($package) must not depend on \(.name)"
+        else
+          (.kind // empty | "\($on) as a \(.)-dependency; only a normal dependency is allowed"),
+          (select(.optional) | "\($on) as optional; it must always be built"),
+          (.target // empty | "\($on) only for the platform \(.); it must be for every platform"),
+          (.rename // empty | "\($on) under the name \(.); it must keep its own name"),
+          if .name == "hook" then
+            select(.path != $hook) | "\($on) from elsewhere; it must be the path ../hook"
+          else
+            (select(.source != "registry+https://github.com/rust-lang/crates.io-index")
+              | "\($on) from \(.source // .path); it must come from crates.io"),
+            (select(.req | test("^=[0-9]+\\.[0-9]+\\.[0-9]+$") | not)
+              | "\($on) without an exact version: it asks for \(.req), not =x.y.z"),
+            (select(.uses_default_features) | "\($on) with default features on; they must be off"),
+            (select(.features != ["bundled"])
+              | "\($on) with the features [\(.features | join(", "))]; they must be exactly bundled")
+          end
+        end),
+    (.features | to_entries[] | .key as $feature | .value[]
+      | select(test("^rusqlite\\??/"))
+      | "\($package) turns on \(.) in its feature \($feature); only bundled is allowed")
+' <<<"$metadata")
+while read -r problem; do
+  [[ -z $problem ]] || fail "$problem"
+done <<<"$problems"
 ((failed == 0)) || exit 1
 
 # Then every crate that is really built, at its exact version.

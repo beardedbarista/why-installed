@@ -14,6 +14,7 @@ fi
 # `#![allow(` or `#![cfg_attr(..., allow(` at the start of a line. The whole file
 # is matched at once, so any whitespace, line breaks included, may sit between
 # the parts. It stops habit and accident, not deliberate disguise.
+# Known: one inside a block comment or string is rejected too. That errs safe.
 inner_allow='(?m)^\s*#\s*!\s*\[\s*(cfg_attr\b[^\]]*?\b)?allow\s*\('
 
 failed=0
