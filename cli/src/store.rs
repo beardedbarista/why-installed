@@ -66,10 +66,12 @@ const SAVE_LOGGED: &str = "
         automatic = coalesce(automatic, excluded.automatic)
 ";
 
-/// Saves an install from shell history, of which there is one per package. The
-/// same command and time fill in unknown facts. Any other replaces every fact,
-/// so that those of two commands never mix. In `SET`, a bare column is the old
-/// value.
+/// Saves an install from shell history, of which there is one per package: the
+/// latest. The saved row changes only if its time is unknown, or the new one is
+/// the same or later. So an earlier or undated command leaves a dated row whole,
+/// and of two undated ones the last saved is kept. The same command and time
+/// fill in unknown facts. Any other replaces every fact, so that those of two
+/// commands never mix. In `SET` and `WHERE`, a bare column is the old value.
 const SAVE_TYPED: &str = "
     INSERT INTO installs
         (package, arch, version, time, command, folder, uid, automatic, source)
@@ -86,6 +88,7 @@ const SAVE_TYPED: &str = "
             iif(same, coalesce(automatic, excluded.automatic), excluded.automatic)
         FROM (SELECT command IS excluded.command AND time IS excluded.time AS same)
     )
+    WHERE time IS NULL OR excluded.time >= time
 ";
 
 /// Where an install was learned from.
@@ -177,7 +180,9 @@ impl Store {
     }
 
     /// Turns local time, as `2026-03-14 10:20:30`, into seconds since 1970.
-    /// `None` if it is not a time of that shape, or the clocks skipped it.
+    /// `None` if it is not a time of that shape, or the clocks skipped it. When
+    /// the clocks go back and an hour happens twice, a time in it gives one of
+    /// the two, depending on the time zone, and cannot tell which was meant.
     ///
     /// # Errors
     ///
@@ -652,24 +657,36 @@ mod tests {
         assert_eq!(store.diary().unwrap(), [logged(), second()]);
     }
 
+    /// A shell-history row for `ripgrep` whose time bash did not save.
+    fn undated(command: &str) -> Install {
+        Install {
+            time: None,
+            ..typed(command, 0)
+        }
+    }
+
     #[test]
     fn replaces_shell_history_rows() {
-        let first = || with_details(typed("apt install ripgrep", 1_000), "/tmp", 1000, false);
+        let dated = || typed("apt install ripgrep", 1_000);
         let cases = [
-            ("command", typed("apt install ripgrep jq", 1_000)),
-            ("time", typed("apt install ripgrep", 2_000)),
+            ("same time", dated(), typed("apt install ripgrep jq", 1_000)),
+            ("later", dated(), typed("apt install ripgrep", 2_000)),
             (
-                "older and undated",
-                Install {
-                    time: None,
-                    ..typed("apt install ripgrep", 0)
-                },
+                "dated after undated",
+                undated("apt install ripgrep"),
+                dated(),
+            ),
+            (
+                "undated after undated",
+                undated("apt install ripgrep"),
+                undated("apt install ripgrep jq"),
             ),
         ];
-        for (name, second) in cases {
+        for (name, first, second) in cases {
             let scratch = Scratch::new();
             let mut store = scratch.store();
-            assert_eq!(store.save(&[first()]).unwrap(), 1);
+            let first = with_details(first, "/tmp", 1000, false);
+            assert_eq!(store.save(&[first]).unwrap(), 1);
             assert_eq!(
                 store.save(std::slice::from_ref(&second)).unwrap(),
                 0,
@@ -677,6 +694,46 @@ mod tests {
             );
             // Nothing of the first command is left.
             assert_eq!(store.history("ripgrep").unwrap(), [second], "{name}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_latest_shell_history_row() {
+        let saved = || {
+            with_details(
+                typed("apt install ripgrep", 2_000),
+                "/home/sam/web",
+                1000,
+                false,
+            )
+        };
+        let cases = [
+            ("earlier", typed("apt install ripgrep jq", 1_000)),
+            ("same command, earlier", typed("apt install ripgrep", 1_000)),
+            ("unknown time", undated("apt install ripgrep jq")),
+            ("same command, unknown time", undated("apt install ripgrep")),
+        ];
+        for (name, second) in cases {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            assert_eq!(store.save(&[saved()]).unwrap(), 1);
+            let second = with_details(second, "/tmp", 0, true);
+            assert_eq!(store.save(&[second]).unwrap(), 0, "{name}");
+            assert_eq!(store.history("ripgrep").unwrap(), [saved()], "{name}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_latest_of_a_batch_in_either_order() {
+        let later = || typed("apt install ripgrep", 2_000);
+        let earlier = || typed("apt install ripgrep jq", 1_000);
+        for batch in [[later(), earlier()], [earlier(), later()]] {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            assert_eq!(store.save(&batch).unwrap(), 1);
+            assert_eq!(store.history("ripgrep").unwrap(), [later()]);
+            assert_eq!(store.save(&batch).unwrap(), 0);
+            assert_eq!(store.history("ripgrep").unwrap(), [later()]);
         }
     }
 
