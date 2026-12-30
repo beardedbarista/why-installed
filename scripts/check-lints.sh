@@ -12,8 +12,9 @@ if [[ -z $manifests ]]; then
 fi
 
 # `#![allow(` or `#![cfg_attr(..., allow(` at the start of a line. The whole file
-# is matched at once, so the attribute may span lines.
-inner_allow='(?m)^\s*#!\[\s*(cfg_attr\b[^\]]*?\b)?allow\s*\('
+# is matched at once, so any whitespace, line breaks included, may sit between
+# the parts. It stops habit and accident, not deliberate disguise.
+inner_allow='(?m)^\s*#\s*!\s*\[\s*(cfg_attr\b[^\]]*?\b)?allow\s*\('
 
 failed=0
 while read -r manifest; do
