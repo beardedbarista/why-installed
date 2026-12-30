@@ -73,7 +73,7 @@ pub fn parse(text: &[u8]) -> Parsed {
 
 /// Reads the lines of one entry. `None` means it installed nothing.
 fn entry(lines: &[&str]) -> Result<Option<Entry>, Damaged> {
-    let mut fields: Vec<(&str, String)> = Vec::new();
+    let mut fields: Vec<(&str, &str)> = Vec::new();
     for &line in lines {
         let field = line
             .split_once(": ")
@@ -82,18 +82,14 @@ fn entry(lines: &[&str]) -> Result<Option<Entry>, Damaged> {
             if fields.iter().any(|(seen, _)| *seen == name) {
                 return Err(Damaged);
             }
-            fields.push((name, value.to_string()));
-        } else if let Some(("Commandline", command)) = fields.last_mut() {
-            // Apt writes the line breaks of a command as they are.
-            command.push('\n');
-            command.push_str(line);
+            fields.push((name, value));
         }
     }
     let value = |wanted: &str| {
         fields
             .iter()
             .find(|(name, _)| *name == wanted)
-            .map(|(_, value)| value.as_str())
+            .map(|&(_, value)| value)
     };
     let start_local = value("Start-Date").and_then(start).ok_or(Damaged)?;
     let Some(list) = value("Install") else {
@@ -323,18 +319,12 @@ End-Date: 2026-03-14  10:20:43
     }
 
     #[test]
-    fn joins_a_command_that_has_line_breaks() {
+    fn ignores_a_line_that_is_not_a_known_field() {
         let text = ENTRY.replace(
             "apt install terraform",
-            "apt install -o A=one\ntwo: three\n  terraform",
+            "apt install terraform\ntwo: three\n  more",
         );
-        let entry = only_entry(text.as_bytes());
-        assert_eq!(
-            entry.command.as_deref(),
-            Some("apt install -o A=one\ntwo: three\n  terraform")
-        );
-        assert_eq!(entry.uid, Some(1000));
-        assert_eq!(entry.installed.len(), 2);
+        assert_eq!(only_entry(text.as_bytes()), only_entry(ENTRY.as_bytes()));
     }
 
     #[test]

@@ -223,7 +223,10 @@ const APT: Options = Options {
         "default-release",
         "host-architecture",
         "option",
+        "planner",
+        "solver",
         "target-release",
+        "with-source",
     ],
     short_idle: &['d', 'h', 's', 'v'],
     long_idle: &[
@@ -263,6 +266,36 @@ fn read_option(option: &str, options: &Options) -> (bool, bool) {
         None => (bundle, false),
     };
     (flags.contains(options.short_idle), takes_next)
+}
+
+/// The setting that an apt `-o` or `--option` word gives: attached to it, or
+/// else the `next` word.
+fn setting<'a>(option: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+    let attached = if let Some(long) = option.strip_prefix("--") {
+        let (name, value) = long.split_once('=').unwrap_or((long, ""));
+        (name == "option").then_some(value)?
+    } else {
+        let (flags, value) = option.strip_prefix('-')?.split_once('o')?;
+        // An earlier option that takes a value would have used the `o`.
+        (!flags.contains(APT.short_with_value)).then_some(value)?
+    };
+    if attached.is_empty() {
+        next
+    } else {
+        Some(attached)
+    }
+}
+
+/// Whether an apt setting makes it only simulate or download. Apt ignores the
+/// case of names.
+fn stops_installing(setting: &str) -> bool {
+    const NO: &[&str] = &["false", "0", "no", "off", "without", "disable"];
+    setting.split_once('=').is_some_and(|(name, value)| {
+        ["APT::Get::Simulate", "APT::Get::Download-Only"]
+            .iter()
+            .any(|idle| name.eq_ignore_ascii_case(idle))
+            && !NO.iter().any(|no| value.eq_ignore_ascii_case(no))
+    })
 }
 
 /// Drops the variable assignments at the start of a command.
@@ -320,11 +353,13 @@ fn install(command: &[Word]) -> Option<(String, Vec<String>)> {
             options_ended = true;
         } else {
             let (idle, takes_next) = read_option(&word.value, &APT);
-            if idle {
+            let next = if takes_next {
+                arguments.next().map(|next| next.value.as_str())
+            } else {
+                None
+            };
+            if idle || setting(&word.value, next).is_some_and(stops_installing) {
                 return None;
-            }
-            if takes_next {
-                arguments.next();
             }
         }
     }
@@ -657,6 +692,12 @@ mod tests {
             "apt -v install git",
             "apt install --version git",
             "apt install --assume-no git",
+            "apt -o APT::Get::Simulate=true install git",
+            "apt -oAPT::Get::Simulate=1 install git",
+            "apt -yoAPT::Get::Simulate=yes install git",
+            "apt --option apt::get::simulate=TRUE install git",
+            "apt --option=APT::Get::Download-Only=true install git",
+            "apt-get install git -o APT::GET::DOWNLOAD-ONLY=on",
             "apt install",
             "apt",
             "apt update",
@@ -685,6 +726,16 @@ mod tests {
             "apt --host-architecture armhf install git",
             "apt -P nocheck install git",
             "apt --build-profiles nocheck install git",
+            "apt install --solver internal git",
+            "apt install --planner internal git",
+            "apt install --with-source extra.list git",
+            "apt -o APT::Get::Simulate=false install git",
+            "apt -oAPT::Get::Simulate=0 install git",
+            "apt --option APT::Get::Download-Only=No install git",
+            "apt --option=APT::Get::Download-Only=off install git",
+            "apt -o APT::Get::Simulate=without install git",
+            "apt -o APT::Get::Simulate=disable install git",
+            "apt -c APT::Get::Simulate=true install git",
         ] {
             check(&[(line, &[(line, &["git"])])]);
         }
