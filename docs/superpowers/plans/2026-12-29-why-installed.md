@@ -361,7 +361,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 - Consumes: `Store::history`, `diary`, `note`, `set_note`; `import::refresh`.
 - Produces: `pub fn apt_why(package: &str) -> Option<String>` in `system.rs`, which is `None` unless the command succeeds; `pub fn render(...) -> String` and `pub fn render_diary(...) -> String` in `why.rs`, which take data and do no input or output.
 
-- [ ] **Step 1: Write failing tests:**
+- [x] **Step 1: Write failing tests:**
   - `shows_every_fact`: output equals the example in spec section 9 up to the `source:` line.
   - `says_unknown`: a shell-history record shows `installed unknown` and `folder:  unknown`.
   - `mentions_earlier_installs`: three installs add `2 earlier installs`.
@@ -372,10 +372,10 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `shows_the_time_as_apt_wrote_it`: the time shown is apt's own text, whatever the computer's zone is now. The converted time only sorts.
   - `apt_rows_hide_the_shell_history_row`: a package with rows from both is listed and counted from apt's alone.
   - `asks_only_at_a_terminal`: with input or output redirected there is no prompt; Enter alone saves nothing; `--note` saves without asking.
-- [ ] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 3: Implement and connect.** An installed package with no record can still be given a note.
-- [ ] **Step 4: Run** `make check`. Expected: pass.
-- [ ] **Step 5: Commit** `Answer why a package is installed`.
+- [x] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
+- [x] **Step 3: Implement and connect.** An installed package with no record can still be given a note.
+- [x] **Step 4: Run** `make check`. Expected: pass.
+- [x] **Step 5: Commit** `Answer why a package is installed`.
 
 ---
 

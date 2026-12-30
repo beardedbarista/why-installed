@@ -6,14 +6,14 @@ You know that package you installed eight months ago? Neither do I.
 
 `why-installed` remembers for you. Every time you install something with apt on
 Ubuntu, it writes down when you did it, which folder you were in, and the exact
-command you ran. You'll be able to add a note too, for when "it seemed like a good
+command you ran. You can add a note too, for when "it seemed like a good
 idea at the time" isn't enough detail.
 
 Apt does keep its own log, but it throws it out after about a year and never
 mentions which project you were working on. The end goal is a short package list,
 with reasons, so you can set up a new machine without playing detective.
 
-> **Work in progress.** It takes notes and files them away. It just can't answer questions yet.
+> **Work in progress.** It takes notes and answers questions. It can't write your package list yet.
 
 ## Status
 
@@ -27,16 +27,16 @@ with reasons, so you can set up a new machine without playing detective.
 | Read apt's logs and bash history | Done |
 | SQLite database | Done |
 | `why-installed import` | Done |
-| `why-installed why` | Next |
-| `why-installed export` | Planned |
+| `why-installed why` | Done |
+| `why-installed export` | Next |
 | Full test from install to a rebuilt machine | Planned |
 
 The [design](docs/superpowers/specs/2026-12-29-why-installed-design.md) and the
 [build plan](docs/superpowers/plans/2026-12-29-why-installed.md) explain each part.
 
-## What it will look like
+## What it looks like
 
-This is the design, not something you can run yet:
+An invented example:
 
 ```
 $ why-installed why terraform
@@ -103,7 +103,25 @@ dist/why-installed import
 
 Run it as yourself, not with `sudo`. It saves them in
 `~/.local/share/why-installed/why.db`, which only you can read, and running it again
-adds only what is new. There is no command to show them yet.
+adds only what is new.
+
+Then ask about a package, keep a note on it, or list everything:
+
+```
+dist/why-installed why jq
+dist/why-installed why jq --note "reading API replies"
+dist/why-installed why
+```
+
+```
+$ dist/why-installed why
+2026-03-14 10:20 | apt install jq | folder /home/sam/web
+  jq (reading API replies)
+  came along: libjq1 libonig5
+```
+
+`why` reads apt's logs and the hook's log each time, so new installs are there
+without an `import`. Only `import` reads bash history.
 
 ## Development
 

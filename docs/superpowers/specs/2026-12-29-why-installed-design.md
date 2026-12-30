@@ -318,14 +318,69 @@ terraform: installed 2026-03-14 10:20
 No note yet. Why did you install it? >
 ```
 
-- It shows the latest install and says how many earlier ones exist.
-- It asks for a note only when none exists and a person is at the terminal.
-  Pressing Enter skips it.
-- `--note TEXT` adds or replaces a note without asking.
-- For an automatic package it says "came along with" and gives the command that
-  brought it in. It adds the output of `apt why` if that command works.
-- With no package name, it prints the whole history, oldest first, with undated
-  entries at the end. This is the "diary" from the original idea **(call)**.
+It first saves what apt's logs and the hook's log say, as `import` does. It never
+reads bash history. Warnings go to standard error, and the answer follows.
+
+**Which rows count**
+
+- If apt's logs have a row for a package, its row from bash history is ignored.
+- `NAME:ARCH` uses the rows of that architecture and those of an unknown one. An
+  architecture with no rows is "no record". `NAME:all` uses every row, since apt
+  logs such packages under the computer's own architecture.
+- One run that installed a package for two architectures is one install. It came
+  along only if it did so for both.
+- The latest install is shown. An install without a time is ordered by apt's text
+  read as UTC, and one with neither comes last.
+
+**The answer**
+
+- The time of a row from apt's logs is apt's own text, without the seconds. That of
+  a row from bash history is shown in the computer's zone. One that is not a date is
+  `unknown`.
+- `source:` is `apt log` or `bash history`.
+- A `note:` line follows if there is a note, then the number of earlier installs if
+  there are any.
+- For an automatic package, `came along with:` takes the place of `command:`. If the
+  package is installed, the output of `apt why` follows, indented, if that command
+  succeeds. Ubuntu 24.04's apt does not have it.
+- A package that is not installed now gets the line `It is not installed now.`
+- Control characters in anything shown are written out, so that a log cannot send
+  codes to the terminal or fake a line.
+
+**Without a row**
+
+| Case | Output | Exit |
+|---|---|---|
+| Installed, no note | It is installed, no record says why, and `import` also looks in bash history | 1 |
+| Installed, with a note | That it is installed with no record, then the note | 0 |
+| Not installed | It is not installed and has no record, then any note | 1 |
+
+The messages for exit code 1 go to standard error, and so does the number of
+damaged log entries, which is given only when there is no row.
+
+**Notes**
+
+- A note belongs to the name, without the architecture.
+- It asks for one only when there is none, the package has a row or is installed,
+  and standard input and output are both a terminal. Pressing Enter, or ending the
+  input with Ctrl-D, saves nothing.
+- `--note TEXT` adds or replaces a note without asking. It saves nothing for a name
+  with no row that is not installed, which is most likely misspelled. A text of only
+  spaces is refused.
+
+**The diary**
+
+With no package name, it prints the whole history, oldest first, with undated
+entries at the end. This is the "diary" from the original idea **(call)**. Each run
+of apt is one block. Packages that came along have a line of their own.
+
+```
+2026-03-14 10:20 | apt install terraform | folder unknown
+  terraform (needed for the lab)
+  came along: libexample libother
+unknown | apt install jq | folder unknown
+  jq
+```
 
 ### export
 
