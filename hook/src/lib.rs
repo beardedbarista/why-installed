@@ -372,22 +372,27 @@ mod tests {
         const SEED: u64 = 0x5eed_1234_abcd_0001;
         let mut random = Random(SEED);
         for round in 0..10_000 {
-            let input = if round % 2 == 0 {
-                random.bytes(64)
-            } else {
-                random.nearly_valid()
+            // A panic anywhere in the round, also while making the input or
+            // writing what was read, must say how to repeat it.
+            let context = format!("seed {SEED:#x}, round {round}");
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if round % 2 == 0 {
+                    random.bytes(64)
+                } else {
+                    random.nearly_valid()
+                }
+            }));
+            let Ok(input) = made else {
+                panic!("making the input panicked: {context}");
             };
-            let context = format!(
-                "seed {SEED:#x}, round {round}, input {}",
-                input.escape_ascii()
-            );
-            let decoded = std::panic::catch_unwind(|| HookLine::decode(&input));
-            assert!(decoded.is_ok(), "decode panicked: {context}");
-            // Whatever is accepted must be written and read back unchanged.
-            if let Ok(Ok(accepted)) = decoded {
-                let again = HookLine::decode(&accepted.encode());
-                assert_eq!(again, Ok(accepted), "{context}");
-            }
+            let checked = std::panic::catch_unwind(|| {
+                // Whatever is accepted must be written and read back unchanged.
+                if let Ok(accepted) = HookLine::decode(&input) {
+                    let again = HookLine::decode(&accepted.encode());
+                    assert_eq!(again, Ok(accepted));
+                }
+            });
+            assert!(checked.is_ok(), "{context}, input {}", input.escape_ascii());
         }
     }
 }

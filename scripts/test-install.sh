@@ -670,8 +670,11 @@ scenario_zone() {
   # The zone of the computer, as most people have it.
   sudo ln -sf /usr/share/zoneinfo/Pacific/Marquesas /etc/localtime
   as_sam_in_web sudo apt-get install -y tree
+  # An empty TZ means UTC to apt, whatever the computer's zone.
+  as_sam_in_web sudo env TZ= apt-get install -y sl
   sudo ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime
   check_zone "the computer's zone" tree -34200
+  check_zone 'an empty TZ' sl 0
 }
 
 # replace_date BODY: puts a script where the hook looks for `date`. The real one
