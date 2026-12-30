@@ -305,7 +305,7 @@ impl Store {
 
 ### Task 7: Import
 
-**Files:** Create `cli/src/import.rs`, `cli/src/system.rs`, `cli/src/args.rs`; modify `cli/src/main.rs`.
+**Files:** Create `cli/src/import.rs`, `cli/src/system.rs`, `cli/src/args.rs`; modify `cli/src/main.rs`, `cli/src/store.rs`, `scripts/test-install.sh`.
 
 **Interfaces:**
 - Consumes: both `parse` functions, `HookLine::decode`, `Store`.
@@ -314,7 +314,6 @@ impl Store {
 ```rust
 // system.rs
 pub fn installed_packages() -> Result<BTreeSet<String>, Error>;  // dpkg-query
-pub fn manual_packages() -> Result<BTreeSet<String>, Error>;     // apt-mark showmanual
 pub fn read_maybe_gzip(path: &Path) -> Result<Vec<u8>, Error>;   // gzip -dc for .gz
 // import.rs
 pub struct Paths { pub apt_logs: PathBuf, pub hook_log: PathBuf, pub bash_history: PathBuf,
@@ -332,6 +331,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `matches_the_latest_earlier_line`: of hook lines at 100 and 200, an entry at 205 takes the one at 200.
   - `uses_each_line_once`: two identical entries at 205 and 206 with one hook line give one folder and one `None`.
   - `never_uses_a_later_line`, `needs_the_same_user` and `needs_the_same_command` each give `None`.
+  - `never_uses_a_line_of_another_run`: a matching line gives `None` if a line with another command follows it before the entry, or if it is more than an hour old.
+  - `matches_root_without_a_user`: an entry with no user matches a line from user 0, and its user stays unknown.
   - `ignores_quotes`: logged `apt install -o A=b c` matches the hook's `apt install -o "A=b" c`.
   - `accepts_a_shortened_command`: a 150-byte logged command matches a 300-byte hook command that starts with it; a 20-byte one does not.
 - [ ] **Step 2: Write failing import tests** on temporary folders:
@@ -340,9 +341,12 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
   - `drops_names_that_are_not_installed`: the typo `gti` is not stored.
   - `warns_once_and_continues`: a missing hook log gives one warning and the apt entries are still imported.
   - `refresh_never_reads_bash_history`.
+  - `another_time_zone_adds_nothing`: the same logs imported again under another `TZ` add `0` and change nothing.
+  - `remembers_what_deleted_logs_explained`: a package from an apt log that is gone since gets no shell-history row.
+  - `ignores_an_unfinished_hook_line`: a last line without a newline gives no folder, warning or skipped entry.
 - [ ] **Step 3: Write failing argument tests:** each form in spec section 9 parses; an unknown command, an extra argument, `--note` without text, and `--note` without a package are usage errors.
 - [ ] **Step 4: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 5: Implement, and connect `import` in `main.rs`.** It prints `Imported 12 installs. Skipped 1 damaged entry.` with the real numbers. Refuse to run as root with exit `2`.
+- [ ] **Step 5: Implement, and connect `import` in `main.rs`.** It prints `Imported 12 new installs.` and, if there were any, `Skipped 1 damaged entry.` with the real numbers. Refuse to run as root with exit `2`.
 - [ ] **Step 6: Run** `make check`. Expected: pass.
 - [ ] **Step 7: Commit** `Import past installs`.
 
@@ -377,10 +381,13 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 **Files:** Create `cli/src/export.rs`; modify `cli/src/system.rs`, `cli/src/main.rs`.
 
 **Interfaces:**
-- Consumes: `manual_packages`, `read_maybe_gzip`, `Store`.
+- Consumes: `read_maybe_gzip`, `Store`.
 - Produces:
 
 ```rust
+// system.rs
+pub fn manual_packages() -> Result<BTreeSet<String>, Error>;     // apt-mark showmanual
+// export.rs
 pub enum Origin { Ubuntu, Other(String), Unknown }
 pub fn ubuntu_sources(policy: &str) -> BTreeSet<String>;   // from `apt-cache policy`
 pub fn origins(policy: &str, ubuntu: &BTreeSet<String>) -> BTreeMap<String, Origin>; // from `apt-cache policy PKG...`

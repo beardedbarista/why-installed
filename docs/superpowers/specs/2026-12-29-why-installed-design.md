@@ -174,8 +174,11 @@ creating duplicates.
 | `~/.bash_history` | Command, package names, and time only if bash saved it | Folder |
 
 **Matching the hook to the apt log.** For each apt entry, take the most recent
-unused hook line that has the same command and user and is not later than the
-entry's start time. If there is none, the folder is unknown.
+hook line that is not later than the entry's start time. It gives the folder only
+if it is unused, at most an hour old, and has the same command and user. Otherwise
+the folder is unknown. An older line with the same command is never used instead:
+apt runs one install at a time, so that line belongs to another run. If apt names
+no user, the line must be from user 0, which is what the hook writes for root.
 
 Apt removes quotes from the command it logs and cuts long ones short, at no less
 than 100 bytes. So "same command" means equal once quotes and line breaks are
@@ -195,7 +198,8 @@ hook's command starts with it.
   keep the commands already finished and ignore the rest. Missing an install shows
   as unknown; inventing one would be a false fact.
 - Keep a name only if that package is installed now, which drops typos.
-- Use it only for packages the apt logs do not explain.
+- Use it only for packages the apt logs do not explain, now or in an earlier
+  import whose logs are gone since.
 
 **Bad input.** A malformed entry is skipped and counted, and the count is shown at
 the end. A missing or unreadable source produces a warning, not a failure.
@@ -209,14 +213,18 @@ SQLite at `$XDG_DATA_HOME/why-installed/why.db`, or under `~/.local/share` if
 that is not set. The folder and file are private to the user. The
 tool refuses to run as root, so it cannot create a second database by accident **(call)**.
 
-- **installs:** package, architecture, version, time, command, folder, user,
-  automatic or chosen, and source.
+- **installs:** package, architecture, version, time, the local time as apt wrote
+  it, command, folder, user, automatic or chosen, and source.
 - **notes:** package, text, time written. One note per package.
 
 Saving an apt log entry again fills in its unknown facts and never changes a known
 one. Bash history keeps one row per package, for the latest command. A command
 with an earlier time, or with no time when the saved one has a time, does not
 replace it. Between two commands without times, the one saved last is kept.
+
+Apt writes local time without its zone. The time is worked out in the zone of the
+computer when the entry is first imported. Apt's own text is stored too and tells
+entries apart, so that importing again in another time zone adds no duplicates.
 
 The source is required and limited to known values by the database itself. Time,
 command, folder and user may be empty, which always means unknown. In Rust these
