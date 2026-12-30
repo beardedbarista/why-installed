@@ -10,7 +10,7 @@ export LC_ALL=C
 
 scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
   kinds automatic broken-log short-write deleted-folder import
-  zone no-date hanging-date)
+  zone no-date hanging-date why)
 
 # ---- on the host ----
 
@@ -731,6 +731,133 @@ scenario_hanging-date() {
   done
   same 'the hanging date is left running (processes)' 0 "$left"
   check_offsetless 'date hanging' 'apt-get install -y hello'
+}
+
+# run_why ARGS...: runs `why-installed why` as sam, away from any project folder
+# and without a terminal, and sets `status`, `out` and `err`.
+run_why() {
+  status=0
+  out=$(cd /tmp && /work/dist/why-installed why "$@" </dev/null 2>/tmp/why.err) || status=$?
+  err=$(cat /tmp/why.err)
+}
+
+# check_why WHAT STATUS OUT ERR ARGS...
+check_why() {
+  local what=$1 want_status=$2 want_out=$3 want_err=$4
+  run_why "${@:5}"
+  same "$what: exit code" "$want_status" "$status"
+  same "$what: output" "$want_out" "$out"
+  same "$what: errors" "$want_err" "$err"
+}
+
+# apt_time COMMAND: when apt says it ran COMMAND, without the seconds.
+apt_time() {
+  awk -v RS= -v want="Commandline: $1" \
+    'index($0 "\n", "\n" want "\n") { entry = $0 } END { print entry }' "$history" |
+    sed -n 's/^Start-Date: \(.*\)  \(..:..\):..$/\1 \2/p'
+}
+
+prompt='No note yet. Why did you install it? > '
+terminal=/tmp/terminal
+
+# at_terminal KEYS COMMAND: runs COMMAND at a pseudo-terminal, types KEYS (as
+# for printf) once it has asked, and sets `status` and `out`.
+at_terminal() {
+  rm -f "$terminal"
+  status=0
+  # The typing is not part of a pipeline: a command that ends before it has
+  # been typed at would make it fail, and that says nothing about the command.
+  (cd /tmp && timeout 30 script -qefc "$2" /dev/null) >"$terminal" < <(
+    for _ in {1..100}; do
+      ! grep -qF -- "$prompt" "$terminal" 2>/dev/null || break
+      sleep 0.1
+    done
+    # shellcheck disable=SC2059
+    printf "$1"
+    sleep 1
+  ) || status=$?
+  out=$(tr -d '\r' <"$terminal")
+}
+
+note_of() {
+  sqlite3 "$database" "SELECT text FROM notes WHERE package = '$1'"
+}
+
+# `why-installed why` after real installs.
+scenario_why() {
+  prepare
+  quietly sudo apt-get install -y sqlite3
+  as_sam_in_web sudo apt-get install -y hello
+  as_sam_in_web sudo apt-get install -y jq
+
+  local hello jq came
+  hello=$(apt_time 'apt-get install -y hello')
+  jq=$(apt_time 'apt-get install -y jq')
+  local answer="hello: installed $hello
+  command: apt-get install -y hello
+  folder:  /home/sam/web
+  source:  apt log"
+  check_why 'an answer with a folder' 0 "$answer" '' hello
+  check_why 'with an architecture' 0 "hello:amd64${answer#hello}" '' hello:amd64
+
+  # Ubuntu 24.04's apt has no `why`, so nothing follows.
+  check_why 'an automatic package' 0 "libjq1: installed $jq
+  came along with: apt-get install -y jq
+  folder:  /home/sam/web
+  source:  apt log" '' libjq1
+
+  run_why
+  same 'the diary: exit code' 0 "$status"
+  same 'the diary: errors' '' "$err"
+  came=$(grep -A2 -xF "$jq | apt-get install -y jq | folder /home/sam/web" <<<"$out" |
+    tail -n 2)
+  if [[ $came =~ ^'  jq'$'\n''  came along: '.*'libjq1' ]]; then
+    pass "the diary: the block for jq: ${came//$'\n'/;}"
+  else
+    fail 'the diary: the block for jq' 'jq, then libjq1 having come along' "$out"
+  fi
+  status=0
+  (cd /tmp && /work/dist/why-installed why 2>/tmp/why.err | head -n 1 >/dev/null) || status=$?
+  same 'the diary, closed early: exit code' 0 "$status"
+  same 'the diary, closed early: errors' '' "$(cat /tmp/why.err)"
+
+  check_why 'a misspelled name' 1 '' 'helo is not installed and has no record.' helo
+  check_why 'installed with no record' 1 '' 'bash is installed, but no record says why.
+`why-installed import` also looks in bash history.' bash
+
+  status=0
+  sudo /work/dist/why-installed why hello >/dev/null 2>&1 || status=$?
+  same 'why with sudo exits' 2 "$status"
+
+  local program_why=/work/dist/why-installed
+  at_terminal '\n' "$program_why why hello"
+  same 'Enter alone: exit code' 0 "$status"
+  same 'Enter alone: the answer and the prompt' "$answer
+$prompt" "$out"
+  same 'Enter alone: no note' '' "$(note_of hello)"
+
+  at_terminal '\004' "$program_why why hello"
+  same 'Ctrl-D: exit code' 0 "$status"
+  # A line break follows the prompt, which $( ) takes off `out`.
+  same 'Ctrl-D: the prompt ends its line' "$prompt"$'\r' "$(tail -n 1 "$terminal")"
+  same 'Ctrl-D: no note' '' "$(note_of hello)"
+
+  # With the output in a file there is nobody to read a question.
+  at_terminal 'unasked\n' "$program_why why hello >/tmp/redirected"
+  same 'output redirected: exit code' 0 "$status"
+  same 'output redirected: no prompt' "$answer" "$(cat /tmp/redirected)"
+  same 'output redirected: no note' '' "$(note_of hello)"
+
+  at_terminal 'to greet people\n' "$program_why why hello"
+  same 'a typed note: exit code' 0 "$status"
+  same 'a typed note is saved' 'to greet people' "$(note_of hello)"
+  check_why 'the note is shown' 0 "$answer
+  note:    to greet people" '' hello
+
+  quietly sudo apt-get remove -y hello
+  check_why 'a removed package' 0 "$answer
+  note:    to greet people
+  It is not installed now." '' hello
 }
 
 case "${1-}" in
