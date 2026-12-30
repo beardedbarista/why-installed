@@ -1,5 +1,8 @@
-# Everything that builds and checks the project. Only Docker is needed.
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+# Everything that builds, checks and tests the project. Only Docker is needed.
+ARG UBUNTU=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+
+# Builds and checks.
+FROM $UBUNTU AS tools
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gcc jq libc6-dev \
@@ -46,3 +49,18 @@ RUN mkdir -p hook/src cli/src \
 ENV CARGO_NET_OFFLINE=true \
     HOME=/tmp
 ENTRYPOINT ["as-owner"]
+
+# A fresh machine for the install tests: an invented user with sudo, in the adm
+# group, and a project folder.
+FROM $UBUNTU AS install-test
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends sudo \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --shell /bin/bash --groups sudo,adm sam \
+ && echo 'sam ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/sam \
+ && chmod 440 /etc/sudoers.d/sam \
+ && install -d -o sam -g sam /home/sam/web \
+ # The image deletes downloaded packages, which a real machine does not. The
+ # timed test needs them kept.
+ && rm /etc/apt/apt.conf.d/docker-clean
+USER sam

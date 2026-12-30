@@ -1,4 +1,4 @@
-.PHONY: check plants build
+.PHONY: check plants build test-install
 
 # Format, lint rules, dependency rules, Clippy and tests, with no network.
 check:
@@ -11,3 +11,7 @@ plants:
 # Writes dist/hook and dist/why-installed.
 build:
 	docker compose run --rm --build build
+
+# Real apt installs with the hook, in throwaway containers. Never on this machine.
+test-install: build
+	scripts/test-install.sh

@@ -267,7 +267,7 @@ matters of judgement.
 | Compiler and Clippy | `Cargo.toml`, `clippy.toml` | Safety and correctness |
 | Formatting | `cargo fmt`, default settings | Style |
 | Dependencies | `dependencies.allow`, `scripts/check-deps.sh` | The rule in section 5 |
-| Rule coverage | `scripts/check-lints.sh` | Both packages opt in to the shared lints; Cargo silently skips one that does not |
+| Rule coverage | `scripts/check-lints.sh` | Both packages opt in to the shared lints; Cargo silently skips one that does not. Also rejects inner `#![allow(...)]` attributes, which Clippy's `allow_attributes` ignores |
 | Single command | `make check` | Runs everything above, plus tests, in Docker |
 | Claude Code | `.claude/settings.json` | A Stop hook runs `make check` before AI work can finish |
 | CI | `.github/workflows/check.yml` | Runs `make check`, the install tests and a scan for known vulnerabilities |
@@ -320,6 +320,7 @@ used, so everyone and CI get the same compiler.
 | Command | What runs | Network |
 |---|---|---|
 | `make check` | Format, lints, dependency rules, tests | None |
+| `make plants` | Plants bugs in copies; each must be caught by its check | None |
 | `make test-install` | Real apt installs in fresh Ubuntu containers | Yes, for apt |
 | `make build` | The two finished programs, copied to `dist/` | None |
 
@@ -359,17 +360,29 @@ machine.
 
 ## 12. Not yet verified
 
-- The hook has not run during a real package install. Its folder lookup was
-  tested through apt's `update` hooks, which also start in `/tmp`.
-- The order of the hook and the log entry was read from apt 2.8.0 source code, not
-  observed on 2.8.4.
+**Confirmed on 2026-12-30** by `make test-install`, in a throwaway Ubuntu 24.04
+container with apt 2.8.4 under rootless Docker, not on the owner's machine:
+
+- During real installs with `sudo apt-get install` and `sudo apt install`, apt ran
+  its hooks from `/tmp`, and the hook recorded the folder the command was run
+  from, the user and the command. The command equalled `Commandline:` in apt's
+  log.
+- When the hooks ran, apt's log did not yet hold the `Start-Date` of that
+  install. The hook's time, in whole seconds, was not later than it.
+- The install succeeded with the hook missing, killed by a signal, exiting
+  non-zero and sleeping for 60 seconds. Sleeping added about 2 seconds.
+- The container needs the `SYS_PTRACE` capability. Without it, root could not
+  read the folder or program of `apt` or of any process above it, and the hook
+  wrote nothing.
+
+**Confirmed by `make check`:** the check image builds, and Rust 1.99.1 builds
+everything on the Ubuntu 24.04 base.
+
+**Still not verified:**
+
+- The hook has not run on the owner's machine.
+- `aptitude` has not been run in a real install.
 - `apt why` on Ubuntu 26.04 has not been tried.
-
-- The check image has not been built. Whether Rust 1.99.1 builds everything on the
-  Ubuntu 24.04 base is untested.
-
-The first install test should settle the first two before the import code is built
-on them.
 
 ## 13. Left to the builder
 

@@ -1,10 +1,13 @@
-# Run these through `make`. Neither service gets a network, the Docker socket or
-# extra privileges. The image's entry point runs each command as the owner of
-# the mounted folder, under both rootless and regular Docker.
+# Run these through `make`. No service gets the Docker socket or privileged mode,
+# and only the install tests get a network. The tools image's entry point runs
+# each command as the owner of the mounted folder, under both rootless and
+# regular Docker.
 name: why-installed
 
 x-tools: &tools
-  build: .
+  build:
+    context: .
+    target: tools
   image: why-installed-tools
   init: true
   network_mode: none
@@ -34,3 +37,19 @@ services:
         cargo build --release --locked &&
         install -D -m 755 -t dist
         "$$CARGO_TARGET_DIR/release/hook" "$$CARGO_TARGET_DIR/release/why-installed"
+
+  # One scenario of scripts/test-install.sh per fresh container. Apt needs the
+  # network.
+  install-test:
+    build:
+      context: .
+      target: install-test
+    image: why-installed-install-test
+    init: true
+    # The hook reads where apt was run from in /proc. That needs this capability,
+    # which root has on a real machine and Docker withholds by default.
+    cap_add:
+      - SYS_PTRACE
+    volumes:
+      - ./dist:/work/dist:ro
+      - ./scripts:/work/scripts:ro
