@@ -15,6 +15,10 @@ use crate::error::{Cause, Error};
 /// The version of the tables below, kept in `PRAGMA user_version`.
 const VERSION: i64 = 1;
 
+/// Kept in `PRAGMA application_id`, so that another program's database is not
+/// taken for one of ours. It spells `why1`.
+const APPLICATION_ID: i64 = 0x7768_7931;
+
 /// The tables. In a unique index SQLite treats every `NULL` as different, so
 /// `installs_logged` compares whether a value is known and then the value.
 const SCHEMA: &str = "
@@ -46,6 +50,7 @@ const SCHEMA: &str = "
         text TEXT NOT NULL,
         written INTEGER NOT NULL
     ) STRICT;
+    PRAGMA application_id = 2003335473;
     PRAGMA user_version = 1;
 ";
 
@@ -164,8 +169,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// If the folder or database cannot be used, a newer version wrote it, or
-    /// it is another program's.
+    /// If the folder or database cannot be used, a newer version wrote it, it
+    /// is another program's, or the path is a link to nothing.
     pub fn open(path: &Path) -> Result<Store, Error> {
         if let Some(folder) = path.parent() {
             DirBuilder::new()
@@ -176,6 +181,13 @@ impl Store {
                     path: folder.to_path_buf(),
                     cause: cause.into(),
                 })?;
+        }
+        // SQLite would create the file the link points at, for others to read.
+        if path.is_symlink() && matches!(path.try_exists(), Ok(false)) {
+            return Err(Error::File {
+                path: path.to_path_buf(),
+                cause: "it is a symbolic link to a file that does not exist".into(),
+            });
         }
         create_private(path).map_err(|cause| Error::File {
             path: path.to_path_buf(),
@@ -385,6 +397,8 @@ fn create_private(path: &Path) -> std::io::Result<()> {
     }
 }
 
+const NOT_OURS: &str = "it is not a why-installed database";
+
 /// Opens the database and makes sure it has the tables.
 fn connect(path: &Path) -> Result<Connection, Cause> {
     let mut connection = Connection::open(path)?;
@@ -399,12 +413,16 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
                 transaction
                     .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
             if objects != 0 {
-                return Err("it is not a why-installed database".into());
+                return Err(NOT_OURS.into());
             }
             transaction.execute_batch(SCHEMA)?;
             transaction.commit()?;
             found = VERSION;
         }
+    }
+    let id: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    if id != APPLICATION_ID {
+        return Err(NOT_OURS.into());
     }
     if found != VERSION {
         return Err(format!(
@@ -471,7 +489,7 @@ fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1152,6 +1170,72 @@ mod tests {
             );
             assert_eq!(fs::read(scratch.database()).unwrap(), before, "{tables}");
         }
+    }
+
+    #[test]
+    fn marks_the_database_as_its_own() {
+        let scratch = Scratch::new();
+        scratch.store();
+        let id: i64 = scratch
+            .direct()
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, 0x7768_7931);
+    }
+
+    #[test]
+    fn leaves_a_versioned_database_of_another_program_alone() {
+        // Ours is version 1, and another program's may be any.
+        for set_up in [
+            "PRAGMA user_version = 1",
+            "PRAGMA user_version = 1; CREATE TABLE installs (title TEXT)",
+            "PRAGMA user_version = 2; CREATE TABLE songs (title TEXT)",
+            "PRAGMA user_version = 99; PRAGMA application_id = 1234",
+        ] {
+            let scratch = Scratch::new();
+            fs::create_dir(scratch.0.join("data")).unwrap();
+            scratch.direct().execute_batch(set_up).unwrap();
+            let before = fs::read(scratch.database()).unwrap();
+            let error = Store::open(&scratch.database()).err().unwrap().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "cannot use the database {}: it is not a why-installed database",
+                    scratch.database().display()
+                ),
+                "{set_up}"
+            );
+            assert_eq!(fs::read(scratch.database()).unwrap(), before, "{set_up}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_link_to_a_file_that_is_not_there() {
+        let scratch = Scratch::new();
+        fs::create_dir(scratch.0.join("data")).unwrap();
+        let target = scratch.0.join("elsewhere.db");
+        // Both ways of writing where a link points.
+        for written in [target.clone(), PathBuf::from("../elsewhere.db")] {
+            symlink(&written, scratch.database()).unwrap();
+            let error = Store::open(&scratch.database()).err().unwrap().to_string();
+            assert!(error.contains("why.db"), "{error}");
+            assert!(
+                error.contains("symbolic link to a file that does not exist"),
+                "{error}"
+            );
+            assert!(!target.exists(), "{}", written.display());
+            fs::remove_file(scratch.database()).unwrap();
+        }
+    }
+
+    #[test]
+    fn opens_a_database_through_a_link() {
+        let scratch = Scratch::new();
+        scratch.store().set_note("jq", "kept elsewhere").unwrap();
+        let link = scratch.0.join("link.db");
+        symlink(scratch.database(), &link).unwrap();
+        let store = Store::open(&link).unwrap();
+        assert_eq!(store.note("jq").unwrap().as_deref(), Some("kept elsewhere"));
     }
 
     #[test]
