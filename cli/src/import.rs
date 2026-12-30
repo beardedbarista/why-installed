@@ -54,6 +54,8 @@ pub struct Matched {
     /// When it was installed: exact if a line with an offset matched, and
     /// otherwise apt's text read in the computer's zone.
     pub time: Option<i64>,
+    /// The offset from UTC that made `time` exact, if a line gave one.
+    pub utc_offset: Option<i32>,
 }
 
 /// What the hook's log tells about each entry, in the order of the entries. A
@@ -68,6 +70,7 @@ pub fn match_folders(entries: &[(Clocks, Entry)], hooks: &[HookLine]) -> Vec<Mat
         .map(|(clocks, _)| Matched {
             folder: None,
             time: clocks.local,
+            utc_offset: None,
         })
         .collect();
     for index in oldest_first {
@@ -94,8 +97,11 @@ pub fn match_folders(entries: &[(Clocks, Entry)], hooks: &[HookLine]) -> Vec<Mat
         if !line.folder.is_empty() {
             found.folder = Some(String::from_utf8_lossy(&line.folder).into_owned());
         }
-        if let (Some(wall), Some(offset)) = (clocks.wall, line.offset) {
-            found.time = wall.checked_sub(i64::from(offset));
+        if let (Some(wall), Some(offset)) = (clocks.wall, line.offset)
+            && let Some(exact) = wall.checked_sub(i64::from(offset))
+        {
+            found.time = Some(exact);
+            found.utc_offset = Some(offset);
         }
     }
     matched
@@ -164,7 +170,7 @@ pub fn refresh(store: &mut Store, paths: &Paths) -> Result<Report, Error> {
     let installs: Vec<Install> = timed
         .iter()
         .zip(matched)
-        .flat_map(|((_, entry), matched)| logged(matched.time, entry, matched.folder.as_deref()))
+        .flat_map(|((_, entry), matched)| logged(entry, &matched))
         .collect();
     report.added = store.save(&installs)?;
     Ok(report)
@@ -209,6 +215,7 @@ pub fn import_all(
                     version: None,
                     time: typed.time,
                     local_time: None,
+                    utc_offset: None,
                     command: Some(typed.command.clone()),
                     folder: None,
                     uid: None,
@@ -223,7 +230,7 @@ pub fn import_all(
 }
 
 /// The rows of one apt entry.
-fn logged(time: Option<i64>, entry: &Entry, folder: Option<&str>) -> Vec<Install> {
+fn logged(entry: &Entry, matched: &Matched) -> Vec<Install> {
     entry
         .installed
         .iter()
@@ -231,10 +238,11 @@ fn logged(time: Option<i64>, entry: &Entry, folder: Option<&str>) -> Vec<Install
             package: installed.package.clone(),
             arch: Some(installed.arch.clone()),
             version: Some(installed.version.clone()),
-            time,
+            time: matched.time,
             local_time: Some(entry.start_local.clone()),
+            utc_offset: matched.utc_offset,
             command: entry.command.clone(),
-            folder: folder.map(str::to_string),
+            folder: matched.folder.clone(),
             uid: entry.uid,
             automatic: Some(installed.automatic),
             source: Source::AptLog,
@@ -551,10 +559,11 @@ mod tests {
         }
     }
 
-    fn matched(folder: Option<&str>, time: i64) -> Matched {
+    fn matched(folder: Option<&str>, time: i64, utc_offset: Option<i32>) -> Matched {
         Matched {
             folder: folder.map(str::to_string),
             time: Some(time),
+            utc_offset,
         }
     }
 
@@ -565,7 +574,7 @@ mod tests {
         let line = hook_in(118_000 - 2, -18_000, "/home/sam/web");
         assert_eq!(
             match_folders(&entries, &[line]),
-            [matched(Some("/home/sam/web"), 118_000)]
+            [matched(Some("/home/sam/web"), 118_000, Some(-18_000))]
         );
         // The age is the gap between the clocks: an hour and no more.
         for (before, found) in [(0, true), (3_600, true), (3_601, false), (-1, false)] {
@@ -587,15 +596,15 @@ mod tests {
         )];
         assert_eq!(
             match_folders(&entries, &[hook_in(99_998, 0, "/home/sam/web")]),
-            [matched(Some("/home/sam/web"), 100_000)]
+            [matched(Some("/home/sam/web"), 100_000, Some(0))]
         );
         assert_eq!(
             match_folders(&entries, &[hook(99_998, "/home/sam/web")]),
-            [matched(None, 118_000)]
+            [matched(None, 118_000, None)]
         );
         assert_eq!(
             match_folders(&entries, &[hook(117_998, "/home/sam/web")]),
-            [matched(Some("/home/sam/web"), 118_000)]
+            [matched(Some("/home/sam/web"), 118_000, None)]
         );
     }
 
@@ -611,7 +620,7 @@ mod tests {
         let other_command = hook_in(99_998, 0, "/home/sam/web");
         assert_eq!(
             match_folders(&entries, &[other_command]),
-            [matched(None, 118_000)]
+            [matched(None, 118_000, None)]
         );
     }
 
@@ -628,7 +637,7 @@ mod tests {
         )];
         assert_eq!(
             match_folders(&entries, &[hook_in(99_998, 0, "/home/sam/web")]),
-            [matched(Some("/home/sam/web"), 100_000)]
+            [matched(Some("/home/sam/web"), 100_000, Some(0))]
         );
         assert_eq!(folders(&entries, &[hook(99_998, "/home/sam/web")]), [None]);
     }
@@ -680,6 +689,7 @@ mod tests {
             assert_eq!(saved.folder, some("/home/sam/web"), "{offset}");
             assert_eq!(saved.time, Some(exact), "{offset}");
             assert_eq!(saved.local_time, some(start), "{offset}");
+            assert_eq!(saved.utc_offset, Some(offset), "{offset}");
         }
     }
 
@@ -810,6 +820,7 @@ mod tests {
                 version: Some("1.0-1".to_string()),
                 time: store.to_epoch("2026-03-14 10:20:30").unwrap(),
                 local_time: Some("2026-03-14 10:20:30".to_string()),
+                utc_offset: None,
                 command: Some("apt install jq".to_string()),
                 folder: some("/home/sam/web"),
                 uid: Some(1000),
@@ -995,6 +1006,7 @@ mod tests {
                 version: None,
                 time: Some(1_700_000_000),
                 local_time: None,
+                utc_offset: None,
                 command: Some("apt install jq curl".to_string()),
                 folder: None,
                 uid: None,
@@ -1055,45 +1067,92 @@ mod tests {
         assert_eq!(packages(&store), [("jq".to_string(), Source::AptLog)]);
     }
 
-    /// The time zone cannot be changed inside a test, so the test runs itself
-    /// again, once for each zone, on the same files.
+    /// The time zone cannot be changed inside a test, so the test `name` runs
+    /// itself again with `TZ` set, to import the files in `scratch`. There it
+    /// takes the branch that [`as_child`] is, which adds `expected` installs.
+    fn import_under(zone: &str, name: &str, scratch: &Scratch, expected: usize) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("import::tests::{name}")])
+            .env("TZ", zone)
+            .env(CHILD, scratch.path())
+            .env(EXPECTED, expected.to_string())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{printed}");
+        assert!(printed.contains("1 passed"), "{printed}");
+    }
+
+    const CHILD: &str = "WHY_INSTALLED_TEST_IMPORT_IN";
+    const EXPECTED: &str = "WHY_INSTALLED_TEST_EXPECTED_NEW";
+
+    /// The import, if this is a run that [`import_under`] started.
+    fn as_child() -> bool {
+        let Some(folder) = std::env::var_os(CHILD) else {
+            return false;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        let paths = Paths {
+            apt_logs: folder.join("apt"),
+            hook_log: folder.join("hook.log"),
+            bash_history: folder.join("bash_history"),
+            database: folder.join("data/why.db"),
+        };
+        let mut store = Store::open(&paths.database).unwrap();
+        let report = import_all(&mut store, &paths, &names(&[])).unwrap();
+        let expected = std::env::var(EXPECTED).unwrap().parse().unwrap();
+        assert_eq!(report.added, expected);
+        true
+    }
+
+    const NEW_YORK: &str = "EST5EDT,M3.2.0,M11.1.0";
+    const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+
     #[test]
     fn another_time_zone_adds_nothing() {
-        const CHILD: &str = "WHY_INSTALLED_TEST_IMPORT_IN";
-        const EXPECTED: &str = "WHY_INSTALLED_TEST_EXPECTED_NEW";
-        if let Some(folder) = std::env::var_os(CHILD) {
-            let folder = std::path::PathBuf::from(folder);
-            let paths = Paths {
-                apt_logs: folder.join("apt"),
-                hook_log: folder.join("hook.log"),
-                bash_history: folder.join("bash_history"),
-                database: folder.join("data/why.db"),
-            };
-            let mut store = Store::open(&paths.database).unwrap();
-            let report = import_all(&mut store, &paths, &names(&[])).unwrap();
-            let expected = std::env::var(EXPECTED).unwrap().parse().unwrap();
-            assert_eq!(report.added, expected);
+        if as_child() {
             return;
         }
         let (scratch, paths, store) = sources();
-        let import_in = |zone: &str, expected: &str| {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "import::tests::another_time_zone_adds_nothing"])
-                .env("TZ", zone)
-                .env(CHILD, scratch.path())
-                .env(EXPECTED, expected)
-                .output()
-                .unwrap();
-            let printed = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{printed}");
-            assert!(printed.contains("1 passed"), "{printed}");
-        };
-        import_in("EST5EDT,M3.2.0,M11.1.0", "1");
+        let name = "another_time_zone_adds_nothing";
+        import_under(NEW_YORK, name, &scratch, 1);
         let first = store.diary().unwrap();
         // 14:20:30 in UTC.
         assert_eq!(first[0].time, Some(1_773_498_030));
-        import_in("CET-1CEST,M3.5.0,M10.5.0/3", "0");
+        import_under(BERLIN, name, &scratch, 0);
         assert_eq!(store.diary().unwrap(), first);
         assert!(paths.database.exists());
+    }
+
+    /// The install was made five and a half hours ahead of UTC. The first import
+    /// cannot know that, so what it saves is assumed.
+    #[test]
+    fn an_exact_time_replaces_an_assumed_one_and_stays() {
+        if as_child() {
+            return;
+        }
+        let (scratch, paths, store) = sources();
+        let name = "an_exact_time_replaces_an_assumed_one_and_stays";
+        let saved = || {
+            let saved = store.diary().unwrap().remove(0);
+            (saved.time, saved.utc_offset, saved.folder)
+        };
+        fs::remove_file(&paths.hook_log).unwrap();
+        import_under(NEW_YORK, name, &scratch, 1);
+        assert_eq!(saved(), (Some(1_773_498_030), None, None));
+
+        // 10:20:30 at +05:30 is 04:50:30 in UTC.
+        let exact = 1_773_463_830;
+        let line = hook_in(1_773_463_828, 19_800, "/home/sam/web").encode();
+        scratch.write("hook.log", line);
+        import_under(BERLIN, name, &scratch, 0);
+        let known = (Some(exact), Some(19_800), some("/home/sam/web"));
+        assert_eq!(saved(), known);
+
+        import_under(BERLIN, name, &scratch, 0);
+        fs::remove_file(&paths.hook_log).unwrap();
+        import_under(NEW_YORK, name, &scratch, 0);
+        import_under("UTC0", name, &scratch, 0);
+        assert_eq!(saved(), known);
     }
 }

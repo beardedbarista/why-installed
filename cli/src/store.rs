@@ -29,7 +29,8 @@ const SCHEMA: &str = "
         folder TEXT,
         uid INTEGER,
         automatic INTEGER CHECK (automatic IN (0, 1)),
-        source TEXT NOT NULL CHECK (source IN ('apt_log', 'shell_history'))
+        source TEXT NOT NULL CHECK (source IN ('apt_log', 'shell_history')),
+        utc_offset INTEGER CHECK (utc_offset IS NULL OR time IS NOT NULL)
     ) STRICT;
     CREATE UNIQUE INDEX installs_logged ON installs (
         source,
@@ -49,11 +50,14 @@ const SCHEMA: &str = "
 ";
 
 /// Saves an install from apt's log. One that is already there has its unknown
-/// facts filled in, and its known ones are left alone.
+/// facts filled in, and its known ones are left alone. The one exception is a
+/// time without an offset, which was assumed: one with an offset replaces it,
+/// and the offset comes with it. In `SET`, a bare column is the old value.
 const SAVE_LOGGED: &str = "
     INSERT INTO installs
-        (package, arch, version, time, command, folder, uid, automatic, source, local_time)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        (package, arch, version, time, command, folder, uid, automatic, source, local_time,
+         utc_offset)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
     ON CONFLICT (
         source,
         package,
@@ -63,7 +67,12 @@ const SAVE_LOGGED: &str = "
     ) WHERE source = 'apt_log'
     DO UPDATE SET
         version = coalesce(version, excluded.version),
-        time = coalesce(time, excluded.time),
+        time = iif(
+            utc_offset IS NULL AND excluded.utc_offset IS NOT NULL,
+            excluded.time,
+            coalesce(time, excluded.time)
+        ),
+        utc_offset = coalesce(utc_offset, excluded.utc_offset),
         folder = coalesce(folder, excluded.folder),
         uid = coalesce(uid, excluded.uid),
         automatic = coalesce(automatic, excluded.automatic)
@@ -77,8 +86,9 @@ const SAVE_LOGGED: &str = "
 /// commands never mix. In `SET` and `WHERE`, a bare column is the old value.
 const SAVE_TYPED: &str = "
     INSERT INTO installs
-        (package, arch, version, time, command, folder, uid, automatic, source, local_time)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        (package, arch, version, time, command, folder, uid, automatic, source, local_time,
+         utc_offset)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
     ON CONFLICT (package) WHERE source = 'shell_history'
     DO UPDATE SET (arch, version, time, command, folder, uid, automatic) = (
         SELECT
@@ -131,6 +141,9 @@ pub struct Install {
     /// Local time as apt wrote it. It tells apt's entries apart, since `time`
     /// depends on the time zone of the import. `None` for shell history.
     pub local_time: Option<String>,
+    /// Seconds ahead of UTC that `time` was worked out with, if that is known.
+    /// Without it, `time` assumes the zone of the import.
+    pub utc_offset: Option<i32>,
     pub command: Option<String>,
     pub folder: Option<String>,
     pub uid: Option<u32>,
@@ -428,6 +441,7 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
                 install.automatic,
                 install.source.name(),
                 install.local_time,
+                install.utc_offset,
             ])?;
         }
     }
@@ -445,6 +459,7 @@ fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
         version: row.get("version")?,
         time: row.get("time")?,
         local_time: row.get("local_time")?,
+        utc_offset: row.get("utc_offset")?,
         command: row.get("command")?,
         folder: row.get("folder")?,
         uid: row.get("uid")?,
@@ -511,6 +526,7 @@ mod tests {
             version: None,
             time: None,
             local_time: None,
+            utc_offset: None,
             command: None,
             folder: None,
             uid: None,
@@ -607,6 +623,80 @@ mod tests {
         assert_eq!(store.save(&[untimed]).unwrap(), 1);
         assert_eq!(store.save(&[logged()]).unwrap(), 0);
         assert_eq!(store.history("ripgrep").unwrap(), [logged()]);
+    }
+
+    /// `logged`, with a time that is known to be right.
+    fn exact(time: i64, offset: i32) -> Install {
+        Install {
+            time: Some(time),
+            utc_offset: Some(offset),
+            ..logged()
+        }
+    }
+
+    #[test]
+    fn an_exact_time_replaces_an_assumed_one() {
+        let untimed = Install {
+            time: None,
+            ..logged()
+        };
+        for first in [logged(), untimed] {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            assert_eq!(store.save(std::slice::from_ref(&first)).unwrap(), 1);
+            assert_eq!(store.save(&[exact(4_600, -3_600)]).unwrap(), 0);
+            assert_eq!(
+                store.history("ripgrep").unwrap(),
+                [exact(4_600, -3_600)],
+                "{first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_an_exact_time() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        assert_eq!(store.save(&[exact(4_600, -3_600)]).unwrap(), 1);
+        let assumed = Install {
+            time: Some(9_000),
+            ..logged()
+        };
+        let untimed = Install {
+            time: None,
+            ..logged()
+        };
+        assert_eq!(
+            store
+                .save(&[assumed, untimed, exact(8_200, -7_200)])
+                .unwrap(),
+            0
+        );
+        assert_eq!(store.history("ripgrep").unwrap(), [exact(4_600, -3_600)]);
+    }
+
+    /// An offset of 0 is as good as any other.
+    #[test]
+    fn an_offset_of_zero_makes_a_time_exact() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        store.save(&[logged()]).unwrap();
+        store.save(&[exact(1_000, 0)]).unwrap();
+        store.save(&[exact(8_200, -7_200)]).unwrap();
+        assert_eq!(store.history("ripgrep").unwrap(), [exact(1_000, 0)]);
+    }
+
+    #[test]
+    fn refuses_an_offset_without_a_time() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let install = Install {
+            time: None,
+            utc_offset: Some(0),
+            ..logged()
+        };
+        let error = store.save(&[install]).unwrap_err().to_string();
+        assert!(error.contains("CHECK"), "{error}");
     }
 
     #[test]

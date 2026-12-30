@@ -651,8 +651,9 @@ check_zone() {
   fi
   run_import env
   same "$what: import under another zone exits" 0 "$status"
-  same "$what: folder and exact time" "/home/sam/web|$expected" \
-    "$(sqlite3 "$database" "SELECT folder, time FROM installs WHERE package = '$package'")"
+  same "$what: folder, exact time and offset" "/home/sam/web|$expected|$want" \
+    "$(sqlite3 "$database" \
+      "SELECT folder, time, utc_offset FROM installs WHERE package = '$package'")"
 }
 
 # Installs made in zones other than the one they are imported in.
