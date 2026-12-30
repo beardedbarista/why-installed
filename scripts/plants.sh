@@ -6,7 +6,18 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# After Ctrl-C a program that is still stopping can write into the folder during
+# or just after its removal. So remove it until it stays away. A second Ctrl-C
+# does not cut this short. The last try reports a folder that cannot be removed.
+cleanup() {
+  trap '' HUP INT TERM
+  for _ in 1 2 3 4 5; do
+    rm -rf "$work" 2>/dev/null && sleep 1 && [[ ! -e $work ]] && return
+    sleep 1
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 # Each copy of the tree gets its own target folder. A shared one can hand a copy
 # the results of another, so that a planted bug goes unseen.
