@@ -23,6 +23,8 @@
 - Test data uses invented users, folders and notes. Never copy the owner's real logs or history.
 - Containers get no Docker socket and are not privileged.
 - Write the failing test first. Run `make check` before each commit.
+- The GitHub repository is public. Work on a branch. When a task has passed QA and review, update the status in `README.md`, tick the task's steps here, move the branch's commits to `main` without squashing them, and push. Never push a task that has not passed, and never force-push.
+- Commits use the owner's GitHub noreply address. Never commit personal details, real logs or real history.
 
 ## Review Focus
 
@@ -58,8 +60,8 @@ scripts/               check.sh check-deps.sh check-lints.sh plants.sh hook.sh t
 
 ### Task 0: Owner setup (done by the owner, not an agent)
 
-- [ ] Enable rootless Docker: `sudo apt install uidmap`, then `dockerd-rootless-setuptool.sh install`.
-- [ ] Confirm: `docker run --rm ubuntu:24.04 true` succeeds without `sudo`.
+- [x] Enable rootless Docker: `sudo apt install uidmap`, then `dockerd-rootless-setuptool.sh install`.
+- [x] Confirm: `docker run --rm ubuntu:24.04 true` succeeds without `sudo`.
 - [ ] Start a new Claude Code session in this folder and run `/agents`. `Explore`, `implementer`, `qa-tester` and `reviewer` should be listed. Check again after Task 1, because this folder then becomes its own repository. If they are missing, copy `../.claude/agents/` to `.claude/agents/` and the Orchestration section of `../CLAUDE.md` into this project's `CLAUDE.md`.
 
 ---
@@ -71,8 +73,8 @@ scripts/               check.sh check-deps.sh check-lints.sh plants.sh hook.sh t
 **Interfaces:**
 - Produces: `make check` (no network), `make build` (writes `dist/hook` and `dist/why-installed`), and the package names `hook` (library and program) and `why-installed` (program).
 
-- [ ] **Step 1: Create the repository.** Run `git init -b main` in this folder and commit `docs/` first.
-- [ ] **Step 2: Write `Cargo.toml`** with members `hook` and `cli`, `rust-version = "1.99"`, and `[profile.release] overflow-checks = true`. Pin `rusqlite` with `=0.44.0`. Both members set `[lints] workspace = true`. Workspace lints:
+- [x] **Step 1: Create the repository.** Run `git init -b main` in this folder and commit `docs/` first.
+- [x] **Step 2: Write `Cargo.toml`** with members `hook` and `cli`, `rust-version = "1.99"`, and `[profile.release] overflow-checks = true`. Pin `rusqlite` with `=0.44.0`. Both members set `[lints] workspace = true`. Workspace lints:
 
 ```toml
 [workspace.lints.rust]
@@ -98,13 +100,13 @@ allow_attributes_without_reason = "deny"
 ```
 
   `clippy.toml` sets `allow-unwrap-in-tests`, `allow-expect-in-tests`, `allow-panic-in-tests` and `allow-indexing-slicing-in-tests` to `true`.
-- [ ] **Step 3: Write the `Dockerfile`** on `ubuntu:24.04` pinned by digest, with `gcc` and Rust 1.99.1 including clippy and rustfmt. Run `cargo fetch --locked` during the image build, and set `CARGO_NET_OFFLINE=true`. In `compose.yaml`, the `check` and `build` services mount the project, use `network_mode: none`, and keep build output in `.cache/target`. Files they create must belong to the owner under both rootless and regular Docker.
-- [ ] **Step 4: Write the dependency check.** `dependencies.allow` lists the 11 crates as `name version`. `check-deps.sh` compares it with `cargo tree --locked -e normal,build,dev` for the workspace, and also fails if `hook` has any dependency or `cli` has a direct one other than `rusqlite` and `hook`.
-- [ ] **Step 5: Write `check-lints.sh`.** It fails if any member manifest lacks `[lints]` with `workspace = true`.
-- [ ] **Step 6: Write `check.sh`**, stopping at the first failure and naming each step: `format`, `lint rules`, `dependencies`, `clippy` (`--workspace --all-targets --locked -- -D warnings`), `tests` (`--workspace --locked`).
-- [ ] **Step 7: Verify.** `make check` passes. `make build` produces two programs, and `dist/why-installed` starts on the Ubuntu 24.04 host.
-- [ ] **Step 8: Write `CLAUDE.md`:** what "unknown" means, the dependency rule, `make check`, a credit and link to Paranoid TypeScript at commit `8eb1e4a`, and the differences listed in spec section 10. Add an MIT `LICENSE`, keeping the notice for the borrowed settings.
-- [ ] **Step 9: Commit** `Set up the workspace and its checks`.
+- [x] **Step 3: Write the `Dockerfile`** on `ubuntu:24.04` pinned by digest, with `gcc` and Rust 1.99.1 including clippy and rustfmt. Run `cargo fetch --locked` during the image build, and set `CARGO_NET_OFFLINE=true`. In `compose.yaml`, the `check` and `build` services mount the project, use `network_mode: none`, and keep build output in `.cache/target`. Files they create must belong to the owner under both rootless and regular Docker.
+- [x] **Step 4: Write the dependency check.** `dependencies.allow` lists the 11 crates as `name version`. `check-deps.sh` compares it with `cargo tree --locked -e normal,build,dev` for the workspace, and also fails if `hook` has any dependency or `cli` has a direct one other than `rusqlite` and `hook`.
+- [x] **Step 5: Write `check-lints.sh`.** It fails if any member manifest lacks `[lints]` with `workspace = true`.
+- [x] **Step 6: Write `check.sh`**, stopping at the first failure and naming each step: `format`, `lint rules`, `dependencies`, `clippy` (`--workspace --all-targets --locked -- -D warnings`), `tests` (`--workspace --locked`).
+- [x] **Step 7: Verify.** `make check` passes. `make build` produces two programs, and `dist/why-installed` starts on the Ubuntu 24.04 host.
+- [x] **Step 8: Write `CLAUDE.md`:** what "unknown" means, the dependency rule, `make check`, a credit and link to Paranoid TypeScript at commit `8eb1e4a`, and the differences listed in spec section 10. Add an MIT `LICENSE`, keeping the notice for the borrowed settings.
+- [x] **Step 9: Commit** `Set up the workspace and its checks`.
 
 ---
 
@@ -115,8 +117,8 @@ allow_attributes_without_reason = "deny"
 **Interfaces:**
 - Produces: `make plants`. Each plant is a name, an edit, the step that must fail, and text its output must contain.
 
-- [ ] **Step 1: Write the runner.** It copies the tree to a temporary folder, applies one edit, runs `check.sh`, and requires the named step to fail with the expected text. An edit that changes nothing is an error.
-- [ ] **Step 2: Add these plants:**
+- [x] **Step 1: Write the runner.** It copies the tree to a temporary folder, applies one edit, runs `check.sh`, and requires the named step to fail with the expected text. An edit that changes nothing is an error.
+- [x] **Step 2: Add these plants:**
 
 | Plant | Step | Expected text |
 |---|---|---|
@@ -130,8 +132,8 @@ allow_attributes_without_reason = "deny"
 | Call to an `unsafe fn` in an `unsafe` block | clippy | `unsafe` |
 | Test asserting `1 == 2` | tests | `FAILED` |
 
-- [ ] **Step 3: Verify.** `make plants` reports 9 of 9 caught. Replace one plant's edit with a harmless comment and confirm the runner fails, then restore it.
-- [ ] **Step 4: Commit** `Prove each check catches the bug it is for`.
+- [x] **Step 3: Verify.** `make plants` reports 9 of 9 caught. Replace one plant's edit with a harmless comment and confirm the runner fails, then restore it.
+- [x] **Step 4: Commit** `Prove each check catches the bug it is for`.
 
 ---
 
@@ -151,15 +153,15 @@ impl HookLine {
 }
 ```
 
-- [ ] **Step 1: Write failing tests.**
+- [x] **Step 1: Write failing tests.**
   - `encodes_fields_in_order`: time 1773498030, uid 1000, folder `/home/sam/my project`, command `apt install hello` gives `1\t1773498030\t1000\t/home/sam/my project\tapt install hello\n`.
   - `round_trips_awkward_bytes`: a folder holding a tab, newline, backslash and byte `0xFF` survives, and the encoded form has exactly one newline and four tabs.
   - `rejects_bad_lines`: `2\t...` gives `UnknownVersion`; three fields give `MissingField`; time `abc` gives `BadNumber`; a trailing lone backslash gives `BadEscape`.
   - `never_panics_on_random_input`: 10,000 inputs from a small seeded generator written in the test; print the seed on failure.
-- [ ] **Step 2: Run** `make check`. Expected: `tests` or `clippy` fails because the items do not exist.
-- [ ] **Step 3: Implement.** Escapes are `\\`, `\t`, `\n`, and `\xNN` for bytes that are not valid UTF-8.
-- [ ] **Step 4: Run** `make check`. Expected: pass.
-- [ ] **Step 5: Commit** `Add the hook log line format`.
+- [x] **Step 2: Run** `make check`. Expected: `tests` or `clippy` fails because the items do not exist.
+- [x] **Step 3: Implement.** Escapes are `\\`, `\t`, `\n`, and `\xNN` for bytes that are not valid UTF-8.
+- [x] **Step 4: Run** `make check`. Expected: pass.
+- [x] **Step 5: Commit** `Add the hook log line format`.
 
 ---
 
@@ -178,21 +180,21 @@ pub struct Process { pub parent: u32, pub exe: Vec<u8>, pub folder: Vec<u8>, pub
 pub fn find_apt(start: u32, read: impl Fn(u32) -> Option<Process>) -> Option<Process>;
 ```
 
-- [ ] **Step 1: Write failing unit tests** for `find_apt` using a map of invented processes:
+- [x] **Step 1: Write failing unit tests** for `find_apt` using a map of invented processes:
   - `takes_the_topmost_apt`: hook ← sh ← apt in `/tmp` ← apt in `/home/sam/web` ← sudo ← bash returns the folder `/home/sam/web`.
   - `ignores_automatic_updates`: a parent chain of `python3` and `systemd` returns `None`.
   - `stops_on_a_loop`: a process that is its own ancestor returns `None` within 64 steps.
   - `recognises_each_front_end`: `apt`, `apt-get`, `aptitude` and `aptitude-curses` match; `apt-cache` and `/home/sam/apt/tool` do not.
-- [ ] **Step 2: Implement `find_apt` and `main`.** `main` takes the user ID from `SUDO_UID`, or the owner of `/proc/self`. It joins command arguments with spaces, opens the log for append without creating it, writes the line in one call, and always exits `0`.
-- [ ] **Step 3: Write `scripts/hook.sh install|uninstall`.** Install the program as root-owned `0755` and the log as `root:adm` `0640`, and use the configuration line from spec section 6. Installing twice changes nothing. `uninstall` keeps the log and prints its path.
-- [ ] **Step 4: Write the install tests.** Each runs in a fresh Ubuntu 24.04 container as a user with `sudo`:
+- [x] **Step 2: Implement `find_apt` and `main`.** `main` takes the user ID from `SUDO_UID`, or the owner of `/proc/self`. It joins command arguments with spaces, opens the log for append without creating it, writes the line in one call, and always exits `0`.
+- [x] **Step 3: Write `scripts/hook.sh install|uninstall`.** Install the program as root-owned `0755` and the log as `root:adm` `0640`, and use the configuration line from spec section 6. Installing twice changes nothing. `uninstall` keeps the log and prints its path.
+- [x] **Step 4: Write the install tests.** Each runs in a fresh Ubuntu 24.04 container as a user with `sudo`:
   - From `/home/sam/web`, `sudo apt-get install -y hello` writes one line with that folder, that user and that command.
   - The line's time is not later than the matching `Start-Date` in apt's log.
   - With the hook replaced in turn by a missing file, a program that crashes, and one that sleeps for 60 seconds, the install succeeds. The sleeping case adds less than 5 seconds.
   - After `uninstall`, apt works and the log remains.
-- [ ] **Step 5: Run** `make check` and `make test-install`. Expected: both pass.
-- [ ] **Step 6: Update spec section 12** with what was confirmed.
-- [ ] **Step 7: Commit** `Record the folder and command of each apt install`.
+- [x] **Step 5: Run** `make check` and `make test-install`. Expected: both pass.
+- [x] **Step 6: Update spec section 12** with what was confirmed.
+- [x] **Step 7: Commit** `Record the folder and command of each apt install`.
 
 ---
 
@@ -395,13 +397,13 @@ pub fn render(items: &[Item], original_known: bool) -> String;
 
 ### Task 10: Full circle, automation and README
 
-**Files:** Modify `scripts/test-install.sh`, `scripts/plants.sh`; create `.github/workflows/check.yml`, `.claude/settings.json`, `README.md`.
+**Files:** Modify `scripts/test-install.sh`, `scripts/plants.sh`, `README.md`; create `.github/workflows/check.yml`, `.claude/settings.json`.
 
 - [ ] **Step 1: Add the full-circle test** to `make test-install`. In one container, install the hook, then install `hello` and `tree` from `/home/sam/web`, and save a note on `hello`. Check that `why hello` shows the folder and note, and export. In a second clean container, install from the list using the command in spec section 9, and check that both packages are present and marked manual.
 - [ ] **Step 2: Add three plants** and confirm `make plants` reports 12 of 12: `find_apt` returning the first apt process, `match_folders` accepting later lines, and `render` keeping newlines in notes. Each must fail at `tests` with its own test's name.
 - [ ] **Step 3: Write the CI workflow:** `make check`, `make plants`, `make test-install`, and `cargo audit` on `Cargo.lock`, on every push and once a week. Pin actions by commit, with read-only permissions.
 - [ ] **Step 4: Add the Stop hook** to `.claude/settings.json`. It runs `make check` and blocks with the failing step's output. If `stop_hook_active` is already true, it reports the failure without blocking again. Test it by breaking the formatting, seeing it block, and restoring the file.
-- [ ] **Step 5: Write `README.md`:** what it does, a short example, install and uninstall, what is recorded and where, what it cannot know, and the credit line.
+- [ ] **Step 5: Finish `README.md`,** started after Task 4. It should cover what it does, a short example, install and uninstall, what is recorded and where, what it cannot know, and the credit line.
 - [ ] **Step 6: Run** `make check`, `make plants` and `make test-install`. Expected: all pass.
 - [ ] **Step 7: Commit** `Test the full circle and automate the checks`.
 - [ ] **Step 8: Owner:** install the hook on the real machine, run `import`, and record the terminal session.

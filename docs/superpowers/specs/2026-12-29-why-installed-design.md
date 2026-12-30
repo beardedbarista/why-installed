@@ -95,8 +95,9 @@ A Cargo workspace with two packages:
 The log line format is written and read by one small library inside `hook`, which
 `cli` also uses. The two sides therefore cannot drift apart.
 
-The project gets its own git repository in this folder, as promptprobe has
-**(call)**.
+The project has its own git repository in this folder, published on GitHub as
+`why-installed`. Each task is pushed to `main` once it has passed QA and review,
+so the history shows the work as it happened.
 
 ## 5. Outside packages
 
@@ -138,8 +139,11 @@ Backslashes, tabs, newlines and bytes that are not valid UTF-8 are escaped. The
 line is written with a single append.
 
 If only part of the line fits, as on a nearly full disk, the hook removes that
-part again, so the log gains the whole line or nothing. A folder that has been
+part again, so the log gains the whole line or nothing. The part stays only if the
+removal itself fails or another line already follows it. A folder that has been
 deleted is recorded by its name, without the ` (deleted)` that the kernel adds.
+The suffix stays if something exists at that full path, or if that cannot be
+checked.
 
 **It must never affect apt.** The configured command checks that the hook exists,
 stops it after 2 seconds, discards its output and always reports success:
@@ -151,8 +155,9 @@ DPkg::Pre-Invoke {"[ ! -x H ] || timeout 2 H >/dev/null 2>&1 || true";};
 (`H` stands for `/usr/local/lib/why-installed/hook`.)
 
 **Installing it.** `sudo scripts/hook.sh install` copies the program, creates the
-log and adds `/etc/apt/apt.conf.d/90why-installed`. `uninstall` removes the
-program and the configuration but keeps the log.
+log and adds `/etc/apt/apt.conf.d/90why-installed`. It refuses to install if the
+log or its folder is a symbolic link or not what it should be. `uninstall` removes
+the program and the configuration but keeps the log.
 
 **Privacy.** The log holds folder names, so it is readable only by root and the
 `adm` group. The owner is already in that group.
@@ -377,9 +382,9 @@ container with apt 2.8.4 under rootless Docker, not on the owner's machine:
   non-zero and sleeping for 60 seconds. Sleeping added about 2 seconds.
 - A real `sudo aptitude install` was recorded correctly. Its interactive screen
   was not tried.
-- The container needs the `SYS_PTRACE` capability. Without it, root could not
-  read the folder or program of `apt` or of any process above it, and the hook
-  wrote nothing.
+- The container needs the `SYS_PTRACE` capability. Without it, the hook wrote
+  nothing. Checks made by hand, not by `make test-install`, showed why: root could
+  not read the folder or program of `apt` or of any process above it.
 
 **Confirmed by `make check`:** the check image builds, and Rust 1.99.1 builds
 everything on the Ubuntu 24.04 base.

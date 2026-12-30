@@ -10,6 +10,13 @@ use the host's Rust toolchain, and never weaken a lint or a check to make it
 pass. An exception to a lint is `#[expect(lint, reason = "...")]` on the
 smallest possible scope.
 
+## Publishing
+
+The repository is public on GitHub. Finish a task on a branch, and push it to
+`main` only after QA and review have passed. Keep its separate commits, and never
+force-push. Update the status in `README.md` with each task. Never commit personal
+details, real logs or real shell history.
+
 ## Unknown
 
 A fact that was not recorded is unknown. It is `None` in Rust, `NULL` in SQLite
