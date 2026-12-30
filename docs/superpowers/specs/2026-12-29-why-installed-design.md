@@ -209,11 +209,17 @@ What this cannot settle:
 
 - If the hook failed to write the line of an install, an unused line of the same
   command and user from less than 30 minutes before, on the clock, can take its
-  place. A line also counts as unused once apt has deleted the log with its entry.
+  place.
 - If the clocks change between the hook and apt's entry, the folder is unknown.
 
 Accepted as too unlikely to be worth a fix:
 
+- Which lines are used is worked out from the logs that still exist. So if the hook
+  failed to write the line of an install, the same command ran less than 30 minutes
+  before it, and the entry of that earlier run is in an older log that is now gone,
+  the next import can give the install the earlier run's folder and time zone. Ubuntu
+  starts a new log each month and keeps 12 old ones, so this takes about a year,
+  unless someone deletes a log. A fix would save the used lines in the database.
 - In the hour that repeats when clocks go back, the same command run twice, an hour
   apart to within a second or so, can give the first install the second one's folder
   and time.
