@@ -189,6 +189,11 @@ hook's command starts with it.
 - Handle options, several commands on one line, and `name=version`,
   `name/release` and `name:arch`.
 - Skip variables, wildcards and file paths.
+- Skip simulated and download-only runs, and names ending in `-`, which ask apt to
+  remove a package.
+- Where a line reaches something only a real shell can work out, such as `$(...)`,
+  keep the commands already finished and ignore the rest. Missing an install shows
+  as unknown; inventing one would be a false fact.
 - Keep a name only if that package is installed now, which drops typos.
 - Use it only for packages the apt logs do not explain.
 

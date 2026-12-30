@@ -217,7 +217,7 @@ pub struct Typed { pub time: Option<i64>, pub command: String, pub packages: Vec
 pub fn parse(text: &[u8]) -> Vec<Typed>;
 ```
 
-- [ ] **Step 1: Write failing apt log tests** for this entry:
+- [x] **Step 1: Write failing apt log tests** for this entry:
 
 ```
 Start-Date: 2026-03-14  10:20:30
@@ -232,7 +232,7 @@ End-Date: 2026-03-14  10:20:43
   - `drops_entries_that_install_nothing`: an `Upgrade:`-only entry is left out and not counted as skipped.
   - `skips_and_counts_damage`: an entry with no `Start-Date`, and one with `Install: broken(`, give `skipped == 2` and do not affect a good entry after them.
   - `never_panics_on_random_input`, as in Task 3.
-- [ ] **Step 2: Write failing bash history tests:**
+- [x] **Step 2: Write failing bash history tests:**
 
 | Line | Packages |
 |---|---|
@@ -246,10 +246,10 @@ End-Date: 2026-03-14  10:20:43
   - `uses_bash_timestamps`: a preceding `#1773498030` line sets the time; without one it is `None`.
   - `stores_only_the_install_command`: for the second row, `command` is `apt-get install htop` and contains neither `cd x` nor `tee`.
   - `never_panics_on_random_input`.
-- [ ] **Step 3: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 4: Implement both parsers.** Options that take a value: `-t`, `-o`, `-c`, `--target-release`, `--option`, `--config-file`. A valid package name matches `[a-z0-9][a-z0-9+.-]+`.
-- [ ] **Step 5: Run** `make check`. Expected: pass.
-- [ ] **Step 6: Commit** `Read apt logs and bash history`.
+- [x] **Step 3: Run** `make check`. Expected: fails because the functions do not exist.
+- [x] **Step 4: Implement both parsers.** Options that take a value: `-t`, `-o`, `-c`, `--target-release`, `--option`, `--config-file`. A valid package name matches `[a-z0-9][a-z0-9+.-]+`.
+- [x] **Step 5: Run** `make check`. Expected: pass.
+- [x] **Step 6: Commit** `Read apt logs and bash history`.
 
 ---
 

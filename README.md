@@ -21,8 +21,8 @@ with reasons, so you can set up a new machine without playing detective.
 | Planted bugs that prove each check works | Done |
 | Log line format | Done |
 | Hook that records each install, tested with real installs | Done |
-| Read apt's logs and bash history | Next |
-| SQLite database | Planned |
+| Read apt's logs and bash history | Done, not connected to a command yet |
+| SQLite database | Next |
 | `why-installed import` | Planned |
 | `why-installed why` | Planned |
 | `why-installed export` | Planned |
