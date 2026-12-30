@@ -26,6 +26,7 @@ test-install: build
 #   make update CRATE=name VERSION=x.y.z     set one crate to one version
 # The values reach the recipe in the environment, so that the shell never reads
 # them as code. `--precise=` and `--` keep cargo from reading them as options.
+# Make itself still expands $(...) in a value, as it does in any variable.
 update: export UPDATE_CRATE = $(CRATE)
 update: export UPDATE_VERSION = $(VERSION)
 update:
