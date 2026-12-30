@@ -353,7 +353,8 @@ reads bash history. Warnings go to standard error, and the answer follows.
 |---|---|---|
 | Installed, no note | It is installed, no record says why, and `import` also looks in bash history | 1 |
 | Installed, with a note | That it is installed with no record, then the note | 0 |
-| Not installed | It is not installed and has no record, then any note | 1 |
+| Not installed, no note | It is not installed and has no record | 1 |
+| Not installed, with a note | The same, then the note | 0 |
 
 The messages for exit code 1 go to standard error, and so does the number of
 damaged log entries, which is given only when there is no row.
@@ -364,9 +365,9 @@ damaged log entries, which is given only when there is no row.
 - It asks for one only when there is none, the package has a row or is installed,
   and standard input and output are both a terminal. Pressing Enter, or ending the
   input with Ctrl-D, saves nothing.
-- `--note TEXT` adds or replaces a note without asking. It saves nothing for a name
-  with no row that is not installed, which is most likely misspelled. A text of only
-  spaces is refused.
+- `--note TEXT` adds or replaces a note without asking. For a name that is not
+  installed and has neither a row nor a note, it says that it saved nothing, since the
+  name is most likely misspelled. A text of only spaces is refused.
 
 **The diary**
 

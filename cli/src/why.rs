@@ -309,10 +309,9 @@ fn one(
         .collect::<Result<Vec<_>, _>>()?;
     let rows = counted(history, arch);
     let installed = system::is_installed(name, arch)?;
-    // A name that is neither is most likely misspelled.
-    let known = installed || !rows.is_empty();
-
     let mut text = store.note(name)?;
+    // A name that is none of these is most likely misspelled.
+    let known = installed || !rows.is_empty() || text.is_some();
     if let Some(new) = note.filter(|_| known) {
         let new = new.trim();
         store.set_note(name, new)?;
@@ -331,12 +330,15 @@ fn one(
         installed,
         apt_why: apt_why.as_deref(),
     });
-    // A note is an answer too, on a package that is here.
-    let answered = !rows.is_empty() || (installed && text.is_some());
+    // A note is an answer too.
+    let answered = !rows.is_empty() || text.is_some();
     if answered {
         write!(out, "{answer}")?;
     } else {
         write!(err, "{answer}")?;
+    }
+    if note.is_some() && !known {
+        writeln!(err, "The note was not saved.")?;
     }
     if rows.is_empty() {
         say_damaged(skipped, err)?;
@@ -892,15 +894,27 @@ End-Date: 2026-03-14  10:20:40
         let machine = Machine::new(LOG);
         let ran = machine.ran(Some("terrafrom"), Some("for the lab"), true, b"typed\n");
         assert_eq!((ran.code, ran.out.as_str()), (1, ""));
-        assert_eq!(machine.note("terrafrom"), None);
-        // One that is already there is shown, but it is still not installed.
-        machine.store().set_note("gone", "from long ago").unwrap();
-        let ran = machine.asked("gone");
-        assert_eq!((ran.code, ran.out.as_str()), (1, ""));
         assert_eq!(
             ran.err,
-            "gone is not installed and has no record.\n  note:    from long ago\n"
+            "terrafrom is not installed and has no record.\nThe note was not saved.\n"
         );
+        assert_eq!(machine.note("terrafrom"), None);
+    }
+
+    /// A package that was noted without a record, and removed since.
+    #[test]
+    fn a_note_answers_for_a_package_that_is_gone() {
+        let machine = Machine::new(LOG);
+        machine.store().set_note("gone", "from long ago").unwrap();
+        let ran = machine.asked("gone");
+        assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+        let answer =
+            |note: &str| format!("gone is not installed and has no record.\n  note:    {note}\n");
+        assert_eq!(ran.out, answer("from long ago"));
+        // Its name is no misspelling, so the note can be replaced.
+        let ran = machine.ran(Some("gone"), Some("for the lab"), false, b"");
+        assert_eq!((ran.code, ran.out), (0, answer("for the lab")));
+        assert_eq!(machine.note("gone").as_deref(), Some("for the lab"));
     }
 
     #[test]
