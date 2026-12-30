@@ -53,9 +53,10 @@ while read -r problem; do
 done <<<"$problems"
 ((failed == 0)) || exit 1
 
-# Then every crate that is really built, at its exact version.
+# Then every crate in the build, at its exact version. Those that only another
+# platform needs count too: Cargo.lock holds them, and contributors may build them.
 members=$(jq -r '.packages[].name' <<<"$metadata")
-tree=$(cargo tree --locked --workspace -e normal,build,dev --prefix none -f '{p}')
+tree=$(cargo tree --locked --workspace --target all -e normal,build,dev --prefix none -f '{p}')
 used=()
 while read -r name version source; do
   source=${source%'(*)'}
