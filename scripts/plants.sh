@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Proves that each check catches the bug it is for: plants one bug at a time in a
+# copy of the project and requires check.sh to fail at the expected step, for the
+# expected reason. Run it with `make plants`.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Each copy of the tree gets its own target folder. A shared one can hand a copy
+# the results of another, so that a planted bug goes unseen.
+run_check() {
+  CARGO_TARGET_DIR=$1-target "$1/scripts/check.sh" >"$1.log" 2>&1
+}
+
+# Edits, run inside the copy. They do not depend on what the file already holds.
+append() {
+  printf '\n%s\n' "$2" >>"$1"
+}
+prepend() {
+  sed -i "1i $2" "$1"
+}
+
+mkdir "$work/clean"
+tar --exclude=./.git --exclude=./.cache --exclude=./.superpowers \
+  --exclude=./dist --exclude=./target -cf - . | tar -xf - -C "$work/clean"
+
+# A project that already fails would make every plant look caught. This run also
+# builds the target folder that each plant starts from.
+echo '==> unmodified copy'
+if ! run_check "$work/clean"; then
+  cat "$work/clean.log"
+  echo 'plants: the unmodified copy does not pass, so no plant was tried'
+  exit 1
+fi
+
+total=0
+missed=()
+
+miss() {
+  echo "NOT CAUGHT: $1: $2"
+  missed+=("$1")
+}
+
+# plant NAME STEP TEXT EDIT...: after EDIT, check.sh must fail at STEP, and that
+# step's output must contain TEXT.
+plant() {
+  local name=$1 step=$2 text=$3
+  shift 3
+  total=$((total + 1))
+  local copy=$work/plant-$total
+  # -a keeps the file times, so cargo rebuilds what the edit touched and no more.
+  cp -a "$work/clean" "$copy"
+  cp -a "$work/clean-target" "$copy-target"
+
+  if ! (cd "$copy" && "$@"); then
+    miss "$name" 'the edit failed'
+  elif diff -rq "$work/clean" "$copy" >/dev/null; then
+    miss "$name" 'the edit changed nothing'
+  elif run_check "$copy"; then
+    miss "$name" 'check.sh passed'
+  elif ! grep -qxF -- "check failed at step: $step" "$copy.log"; then
+    cat "$copy.log"
+    miss "$name" "check.sh did not fail at step: $step"
+  elif ! grep -qF -- "$text" <<<"$(sed -n "/^==> $step\$/,/^check failed at step: /{//!p}" "$copy.log")"; then
+    cat "$copy.log"
+    miss "$name" "step $step failed without the text: $text"
+  else
+    echo "caught: $name"
+  fi
+  rm -rf "$copy" "$copy-target" "$copy.log"
+}
+
+plant 'badly indented line' 'format' 'Diff in' \
+  append hook/src/lib.rs '    pub fn planted() {}'
+
+plant 'member without the shared lints' 'lint rules' 'hook/Cargo.toml lacks [lints]' \
+  sed -i '/^\[lints\]$/,/^workspace = true$/d' hook/Cargo.toml
+
+plant 'inner allow attribute' 'lint rules' 'hook/src/lib.rs has an inner allow attribute' \
+  prepend hook/src/lib.rs '#![allow(clippy::unwrap_used, reason = "x")]'
+
+plant 'dependency in hook' 'dependencies' 'hook must have no dependencies, but has rusqlite' \
+  append hook/Cargo.toml '[dependencies.rusqlite]
+version = "=0.44.0"'
+
+plant 'error discarded with let _' 'clippy' 'let_underscore_must_use' \
+  append hook/src/lib.rs 'pub fn planted() {
+    let _ = std::fs::remove_file("x");
+}'
+
+plant 'error discarded with .ok()' 'clippy' 'unused_result_ok' \
+  append hook/src/lib.rs 'pub fn planted() {
+    std::fs::remove_file("x").ok();
+}'
+
+plant 'unwrap outside tests' 'clippy' 'unwrap_used' \
+  append hook/src/lib.rs 'pub fn planted(value: Option<u8>) -> u8 {
+    value.unwrap()
+}'
+
+plant 'unsafe code' 'clippy' 'usage of an `unsafe` block' \
+  append hook/src/lib.rs 'unsafe fn planted_unsafe() {}
+
+pub fn planted() {
+    unsafe { planted_unsafe() }
+}'
+
+# black_box keeps Clippy from rejecting the assertion before the test can run.
+plant 'failing test' 'tests' 'planted_failure ... FAILED' \
+  append hook/src/lib.rs '#[cfg(test)]
+mod planted {
+    #[test]
+    fn planted_failure() {
+        assert_eq!(std::hint::black_box(1), 2);
+    }
+}'
+
+echo "plants: $((total - ${#missed[@]})) of $total caught"
+if ((${#missed[@]} > 0)); then
+  printf 'plants: not caught: %s\n' "${missed[@]}"
+  exit 1
+fi

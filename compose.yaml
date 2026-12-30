@@ -18,6 +18,13 @@ services:
     <<: *tools
     command: ["scripts/check.sh"]
 
+  plants:
+    <<: *tools
+    command: ["scripts/plants.sh"]
+    # The plants go into copies. This keeps the project itself out of reach.
+    volumes:
+      - .:/work:ro
+
   build:
     <<: *tools
     command:

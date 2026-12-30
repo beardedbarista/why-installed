@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Cargo silently skips the shared lints for a member that does not opt in.
+# Cargo silently skips the shared lints for a member that does not opt in, and
+# Clippy's allow_attributes does not see an inner `#![allow]`.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -9,6 +10,10 @@ if [[ -z $manifests ]]; then
   echo 'check-lints: found no workspace members'
   exit 1
 fi
+
+# `#![allow(` or `#![cfg_attr(..., allow(` at the start of a line. The whole file
+# is matched at once, so the attribute may span lines.
+inner_allow='(?m)^\s*#!\[\s*(cfg_attr\b[^\]]*?\b)?allow\s*\('
 
 failed=0
 while read -r manifest; do
@@ -20,5 +25,16 @@ while read -r manifest; do
     echo "check-lints: ${manifest#"$PWD"/} lacks [lints] with workspace = true"
     failed=1
   fi
+
+  # grep exits 1 when nothing matches, and higher when it could not search.
+  status=0
+  sources=$(grep -rlPz --include='*.rs' -- "$inner_allow" "${manifest%/*}") || status=$?
+  ((status <= 1)) || exit "$status"
+  while read -r source; do
+    [[ -z $source ]] && continue
+    echo "check-lints: ${source#"$PWD"/} has an inner allow attribute;" \
+      'use #[expect(lint, reason = "...")] instead'
+    failed=1
+  done <<<"$sources"
 done <<<"$manifests"
 exit "$failed"
