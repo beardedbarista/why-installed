@@ -33,6 +33,13 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// The sentence that tells how many damaged entries were left out.
+#[must_use]
+pub fn damaged(skipped: usize) -> String {
+    let entries = if skipped == 1 { "entry" } else { "entries" };
+    format!("Skipped {skipped} damaged {entries}.\n")
+}
+
 /// The longest a hook line's clock can be before apt's entry, in seconds, and
 /// be its own. Summer time moves clocks by 30 minutes at the least, so a gap
 /// under that cannot hide such a step.

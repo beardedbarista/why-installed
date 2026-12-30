@@ -257,22 +257,20 @@ impl Store {
             .map_err(|cause| self.failed(cause))
     }
 
-    /// Turns seconds since 1970 into local time, as `2026-03-14 10:20`.
+    /// Turns seconds since 1970 into local time, as `2026-03-14 10:20`. `None`
+    /// if that is not a date that can be written so.
     ///
     /// # Errors
     ///
-    /// If SQLite cannot represent the time, or the database fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "why shows times, in Task 8"))]
-    pub fn to_local(&self, epoch: i64) -> Result<String, Error> {
-        let local: Option<String> = self
-            .connection
+    /// If the database fails.
+    pub fn to_local(&self, epoch: i64) -> Result<Option<String>, Error> {
+        self.connection
             .query_row(
                 "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch', 'localtime')",
                 [epoch],
                 |row| row.get(0),
             )
-            .map_err(|cause| self.failed(cause))?;
-        local.ok_or_else(|| self.failed(format!("{epoch} seconds since 1970 is not a date")))
+            .map_err(|cause| self.failed(cause))
     }
 
     /// Saves installs, all or none of them, and returns how many are new.
@@ -307,7 +305,6 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "why uses this, in Task 8"))]
     pub fn history(&self, package: &str) -> Result<Vec<Install>, Error> {
         self.installs(
             "SELECT * FROM installs WHERE package = ?1
@@ -324,7 +321,6 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "why lists this, in Task 8"))]
     pub fn diary(&self) -> Result<Vec<Install>, Error> {
         self.installs(
             "SELECT * FROM installs
@@ -346,7 +342,6 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "why shows notes, in Task 8"))]
     pub fn note(&self, package: &str) -> Result<Option<String>, Error> {
         self.connection
             .query_row(
@@ -363,7 +358,6 @@ impl Store {
     /// # Errors
     ///
     /// If the database fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "why writes notes, in Task 8"))]
     pub fn set_note(&mut self, package: &str, text: &str) -> Result<(), Error> {
         // One statement is its own transaction, and takes the write lock at once.
         self.connection
@@ -1344,8 +1338,7 @@ mod tests {
         let scratch = Scratch::new();
         let store = scratch.store();
         for epoch in [i64::MIN, i64::MAX] {
-            let error = store.to_local(epoch).unwrap_err().to_string();
-            assert!(error.contains(&epoch.to_string()), "{error}");
+            assert_eq!(store.to_local(epoch).unwrap(), None, "{epoch}");
         }
     }
 
@@ -1374,7 +1367,7 @@ mod tests {
             ("2026-01-14 10:20:30", 1_768_404_030, "2026-01-14 10:20"),
         ] {
             assert_eq!(store.to_epoch(text).unwrap(), Some(epoch));
-            assert_eq!(store.to_local(epoch).unwrap(), shown);
+            assert_eq!(store.to_local(epoch).unwrap().as_deref(), Some(shown));
         }
         assert_eq!(store.to_epoch("nonsense").unwrap(), None);
         // The clocks skip this hour.

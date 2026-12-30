@@ -11,10 +11,11 @@ mod scratch;
 mod shell_history;
 mod store;
 mod system;
+mod why;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +24,7 @@ use crate::args::Command;
 use crate::error::Error;
 use crate::import::Paths;
 use crate::store::Store;
+use crate::why::Person;
 
 /// Why a command stopped: an [`Error`], or output that could not be written.
 type Failure = Box<dyn std::error::Error>;
@@ -36,17 +38,33 @@ why-installed remembers why each apt package was installed.
 Usage:
   why-installed import    save the installs in apt's logs, the hook's log
                           and your bash history
+  why-installed why       list every install, the oldest first
+  why-installed why PACKAGE [--note TEXT]
+                          say when a package was installed, with which
+                          command and from which folder, and keep a note on it
   why-installed help      show this text
 
-`why` and `export` are not built yet.
+`export` is not built yet.
 ";
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect();
     let env = |name: &str| std::env::var_os(name);
-    let done = effective_uid()
-        .map_err(Failure::from)
-        .and_then(|uid| run(args, uid, &env, &mut io::stdout(), &mut io::stderr()));
+    let mut input = io::stdin().lock();
+    let person = Person {
+        at_terminal: input.is_terminal() && io::stdout().is_terminal(),
+        input: &mut input,
+    };
+    let done = effective_uid().map_err(Failure::from).and_then(|uid| {
+        run(
+            args,
+            uid,
+            &env,
+            person,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )
+    });
     let failure = match done {
         Ok(code) => return ExitCode::from(code),
         Err(failure) => failure,
@@ -80,12 +98,17 @@ fn absolute(value: Option<OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
-/// Where the database belongs, from `XDG_DATA_HOME` and `HOME`.
-fn database_path(data: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, Error> {
+/// Where the database belongs, from `XDG_DATA_HOME` and `HOME`. `command` is
+/// the one to name if there is no such place.
+fn database_path(
+    command: &str,
+    data: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, Error> {
     let data = absolute(data)
         .or_else(|| absolute(home).map(|home| home.join(".local/share")))
         .ok_or_else(|| Error::Usage {
-            command: "why-installed import".to_string(),
+            command: format!("why-installed {command}"),
             cause: "HOME is not set to a full path, so there is no place for the database".into(),
         })?;
     Ok(data.join("why-installed/why.db"))
@@ -98,8 +121,7 @@ fn summary(added: usize, skipped: usize) -> String {
     if skipped == 0 {
         return imported;
     }
-    let entries = if skipped == 1 { "entry" } else { "entries" };
-    format!("{imported}Skipped {skipped} damaged {entries}.\n")
+    imported + &import::damaged(skipped)
 }
 
 /// Runs one command line and gives the exit code.
@@ -107,6 +129,7 @@ fn run(
     args: Vec<OsString>,
     uid: u32,
     env: &dyn Fn(&str) -> Option<OsString>,
+    person: Person,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Failure> {
@@ -114,7 +137,8 @@ fn run(
         write!(err, "{HELP}")?;
         return Ok(FAILED);
     }
-    let name = match args::parse(args.into_iter())? {
+    let command = args::parse(args.into_iter())?;
+    let name = match command {
         Command::Help => {
             write!(out, "{HELP}")?;
             return Ok(0);
@@ -133,31 +157,43 @@ fn run(
         }
         .into());
     }
-    if name != "import" {
-        writeln!(err, "why-installed: `{name}` is not built yet")?;
-        return Ok(FAILED);
+    match command {
+        Command::Why { package, note } => why::run(
+            &paths(name, env)?,
+            package.as_deref(),
+            note.as_deref(),
+            person,
+            out,
+            err,
+        ),
+        Command::Import => {
+            import(&paths(name, env)?, out, err)?;
+            Ok(0)
+        }
+        Command::Export { .. } | Command::Help => {
+            writeln!(err, "why-installed: `{name}` is not built yet")?;
+            Ok(FAILED)
+        }
     }
-    import(env, out, err)?;
-    Ok(0)
 }
 
-/// Runs `why-installed import`.
-fn import(
-    env: &dyn Fn(&str) -> Option<OsString>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<(), Failure> {
-    let paths = Paths {
+/// Where this computer keeps the sources, and this user the database.
+fn paths(command: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Paths, Error> {
+    Ok(Paths {
         apt_logs: "/var/log/apt".into(),
         hook_log: "/var/log/why-installed/hook.log".into(),
         bash_history: absolute(env("HOME"))
             .map(|home| home.join(".bash_history"))
             .unwrap_or_default(),
-        database: database_path(env("XDG_DATA_HOME"), env("HOME"))?,
-    };
+        database: database_path(command, env("XDG_DATA_HOME"), env("HOME"))?,
+    })
+}
+
+/// Runs `why-installed import`.
+fn import(paths: &Paths, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Failure> {
     let installed = system::installed_packages()?;
     let mut store = Store::open(&paths.database)?;
-    let report = import::import_all(&mut store, &paths, &installed)?;
+    let report = import::import_all(&mut store, paths, &installed)?;
     for warning in &report.warnings {
         writeln!(err, "why-installed: warning: {warning}")?;
     }
@@ -173,13 +209,18 @@ mod tests {
 
     use super::{database_path, run, summary};
     use crate::scratch::Scratch;
+    use crate::why::Person;
 
     /// The exit code, standard output and standard error.
     fn ran(args: &[&str], uid: u32, home: &str) -> (u8, String, String) {
         let args = args.iter().map(OsString::from).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let env = |name: &str| (name == "HOME").then(|| OsString::from(home));
-        let code = match run(args, uid, &env, &mut out, &mut err) {
+        let person = Person {
+            input: &mut &b""[..],
+            at_terminal: false,
+        };
+        let code = match run(args, uid, &env, person, &mut out, &mut err) {
             Ok(code) => code,
             Err(failure) => {
                 err.extend(failure.to_string().into_bytes());
@@ -206,10 +247,18 @@ mod tests {
 
     #[test]
     fn says_what_is_not_built() {
-        for command in ["why", "export"] {
-            let (code, out, err) = ran(&[command], 1000, "/nowhere");
-            assert_eq!((code, out.as_str()), (2, ""), "{command}");
-            assert!(err.contains("not built yet"), "{err}");
+        let (code, out, err) = ran(&["export"], 1000, "/nowhere");
+        assert_eq!((code, out.as_str()), (2, ""));
+        assert!(err.contains("not built yet"), "{err}");
+    }
+
+    #[test]
+    fn names_the_command_that_needs_home() {
+        for command in [&["why"][..], &["why", "jq"], &["import"]] {
+            let (code, _, err) = ran(command, 1000, "sam");
+            assert_eq!(code, 2);
+            let named = format!("cannot run `why-installed {}`: HOME", command[0]);
+            assert!(err.contains(&named), "{err}");
         }
     }
 
@@ -217,16 +266,18 @@ mod tests {
     fn refuses_root_before_touching_a_file() {
         let scratch = Scratch::new();
         let home = scratch.path().to_str().unwrap();
-        let (code, out, err) = ran(&["import"], 0, home);
-        assert_eq!((code, out.as_str()), (2, ""));
-        assert!(err.contains("root"), "{err}");
+        for command in [&["import"][..], &["why"], &["why", "jq", "--note", "x"]] {
+            let (code, out, err) = ran(command, 0, home);
+            assert_eq!((code, out.as_str()), (2, ""));
+            assert!(err.contains("root"), "{err}");
+        }
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn finds_the_database() {
         let path = |data: Option<&str>, home: Option<&str>| {
-            database_path(data.map(OsString::from), home.map(OsString::from))
+            database_path("import", data.map(OsString::from), home.map(OsString::from))
         };
         let in_home = PathBuf::from("/home/sam/.local/share/why-installed/why.db");
         assert_eq!(

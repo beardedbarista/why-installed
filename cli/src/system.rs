@@ -20,6 +20,32 @@ pub fn installed_packages() -> Result<BTreeSet<String>, Error> {
     Ok(installed_names(&String::from_utf8_lossy(&listing)))
 }
 
+/// Whether the package is installed now, in the architecture if one is given.
+/// A package for all architectures is installed in each.
+///
+/// # Errors
+///
+/// If `dpkg-query` cannot be run or does not succeed.
+pub fn is_installed(package: &str, arch: Option<&str>) -> Result<bool, Error> {
+    let Some(arch) = arch else {
+        return Ok(installed_packages()?.contains(package));
+    };
+    let format = "-f=${db:Status-Status}\t${Package}:${Architecture}\n";
+    let listing = run("dpkg-query", &[OsStr::new("-W"), OsStr::new(format)])?;
+    let installed = installed_names(&String::from_utf8_lossy(&listing));
+    Ok([arch, "all"]
+        .iter()
+        .any(|arch| installed.contains(&format!("{package}:{arch}"))))
+}
+
+/// What `apt why` says about a package, or `None` if it does not succeed. Not
+/// every apt has the command.
+#[must_use]
+pub fn apt_why(package: &str) -> Option<String> {
+    let said = run("apt", &[OsStr::new("why"), OsStr::new(package)]).ok()?;
+    Some(String::from_utf8_lossy(&said).into_owned())
+}
+
 /// The content of a file, unpacked if its name ends in `.gz`.
 ///
 /// # Errors
@@ -81,7 +107,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::process::Command;
 
-    use super::{installed_names, installed_packages, read_maybe_gzip, run};
+    use super::{apt_why, installed_names, installed_packages, is_installed, read_maybe_gzip, run};
     use crate::scratch::Scratch;
 
     #[test]
@@ -106,6 +132,29 @@ mod tests {
         let installed = installed_packages().unwrap();
         assert!(installed.contains("dpkg"), "{installed:?}");
         assert!(installed.iter().all(|name| !name.contains(':')));
+    }
+
+    /// The test image is amd64.
+    #[test]
+    fn tells_whether_an_architecture_is_installed() {
+        for (package, arch, installed) in [
+            ("dpkg", None, true),
+            ("dpkg", Some("amd64"), true),
+            ("dpkg", Some("i386"), false),
+            // One for all architectures is installed in each.
+            ("debconf", Some("amd64"), true),
+            ("no-such-package", None, false),
+            ("no-such-package", Some("amd64"), false),
+        ] {
+            let found = is_installed(package, arch).unwrap();
+            assert_eq!(found, installed, "{package} {arch:?}");
+        }
+    }
+
+    /// The apt of the test image has no `why`.
+    #[test]
+    fn has_nothing_to_say_without_apt_why() {
+        assert_eq!(apt_why("dpkg"), None);
     }
 
     #[test]
