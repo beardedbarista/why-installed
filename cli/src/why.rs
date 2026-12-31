@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 
 use crate::Failure;
+use crate::clean::clean;
 use crate::error::Error;
 use crate::import::{self, Paths};
 use crate::store::{Install, Source, Store};
@@ -77,20 +78,6 @@ pub fn counted(rows: Vec<Dated>, arch: Option<&str>) -> Vec<Dated> {
         }
     }
     kept
-}
-
-/// The text with its control characters written out, so that nothing in a log
-/// can send codes to the terminal or fake another line.
-fn clean(text: &str) -> String {
-    let mut clean = String::new();
-    for c in text.chars() {
-        if c.is_control() {
-            clean.extend(c.escape_default());
-        } else {
-            clean.push(c);
-        }
-    }
-    clean
 }
 
 fn or_unknown(fact: Option<&str>) -> String {

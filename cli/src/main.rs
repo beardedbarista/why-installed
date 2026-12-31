@@ -2,6 +2,7 @@
 
 mod apt_log;
 mod args;
+mod clean;
 mod error;
 mod import;
 #[cfg(test)]

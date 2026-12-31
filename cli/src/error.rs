@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::clean::clean;
+
 /// The error underneath an [`Error`].
 pub type Cause = Box<dyn std::error::Error + Send + Sync>;
 
@@ -27,9 +29,11 @@ impl fmt::Display for Error {
             }
             Error::File { path, cause } => write!(f, "cannot use {}: {cause}", path.display()),
             Error::Command { command, cause } => {
-                write!(f, "the command `{command}` failed: {cause}")
+                write!(f, "the command `{}` failed: {cause}", clean(command))
             }
-            Error::Usage { command, cause } => write!(f, "cannot run `{command}`: {cause}"),
+            Error::Usage { command, cause } => {
+                write!(f, "cannot run `{}`: {cause}", clean(command))
+            }
         }
     }
 }
@@ -52,6 +56,31 @@ mod tests {
     use std::path::PathBuf;
 
     use super::Error;
+
+    #[test]
+    fn writes_out_control_characters_of_a_command() {
+        let command = "why-installed why -\u{1b}[2J\n\u{202e}".to_string();
+        let cause = || "see `why-installed help`".into();
+        let shown = "why-installed why -\\u{1b}[2J\\n\\u{202e}";
+        for (error, message) in [
+            (
+                Error::Usage {
+                    command: command.clone(),
+                    cause: cause(),
+                },
+                format!("cannot run `{shown}`: see `why-installed help`"),
+            ),
+            (
+                Error::Command {
+                    command,
+                    cause: cause(),
+                },
+                format!("the command `{shown}` failed: see `why-installed help`"),
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
 
     #[test]
     fn says_what_failed_and_keeps_the_cause() {
