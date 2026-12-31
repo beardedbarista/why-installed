@@ -832,6 +832,15 @@ check_typed_ahead() {
   same 'typed with the command: no note' '' "$(note_of hello)"
   same 'typed with the command: not run' '' "$(compgen -G '/tmp/ran-*' || true)"
 
+  # As a paste arrives from a terminal that does not mark pastes.
+  in_shell "$why why hello\rtouch /tmp/ran-one\rtouch /tmp/ran-two\r" '\n'
+  shows 'pasted with the command' 'Typed before the question, so not used:
+  touch /tmp/ran-one
+  touch /tmp/ran-two
+'
+  same 'pasted with the command: no note' '' "$(note_of hello)"
+  same 'pasted with the command: not run' '' "$(compgen -G '/tmp/ran-*' || true)"
+
   in_shell "$why why jq\n" 'for reading replies\ntouch /tmp/ran-second\ntouch /tmp/ran-third\n'
   same 'three pasted lines: the first is saved' 'for reading replies' "$(note_of jq)"
   shows 'three pasted lines' 'Only one line can be a note, so these were not used:

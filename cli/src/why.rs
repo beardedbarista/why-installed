@@ -395,7 +395,11 @@ fn set_aside(
 ) -> Result<(), Failure> {
     let taken = waiting(pause);
     let taken = String::from_utf8_lossy(&taken);
-    let mut lines = taken.split('\n').filter(|line| !line.is_empty()).peekable();
+    // A shell that is reading its command line leaves Enter as a carriage return.
+    let mut lines = taken
+        .split(['\n', '\r'])
+        .filter(|line| !line.is_empty())
+        .peekable();
     if lines.peek().is_none() {
         return Ok(());
     }
@@ -1276,6 +1280,40 @@ End-Date: 2026-03-14  10:20:40
 
         // Empty lines alone are not worth a word.
         let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"\n\n", b"\n"]);
+        assert!(!ran.out.contains("not used"), "{}", ran.out);
+    }
+
+    #[test]
+    fn shows_whole_what_is_at_the_limits_of_what_is_shown() {
+        let machine = Machine::new(LOG);
+        // Five lines are all shown, with nothing more to count.
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"1\n2\n3\n4\n5\n"]);
+        let end = format!("{BEFORE}  1\n  2\n  3\n  4\n  5\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+
+        // 200 characters are not cut, however many bytes they are.
+        let line = "\u{1f600}".repeat(200);
+        let typed: &'static [u8] = format!("{line}\n").leak().as_bytes();
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[typed]);
+        let end = format!("{BEFORE}  {line}\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+
+        // Only empty lines are dropped: spaces and bytes that are not text show.
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"   \n\xff\n"]);
+        let end = format!("{BEFORE}     \n  \u{fffd}\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+    }
+
+    /// A shell that reads its command line leaves Enter as a carriage return, so
+    /// what arrives with the command has one where each line ends.
+    #[test]
+    fn shows_lines_ended_by_a_carriage_return_one_by_one() {
+        let machine = Machine::new(LOG);
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"one\rtwo\r"]);
+        let end = format!("{BEFORE}  one\n  two\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"\r\r"]);
         assert!(!ran.out.contains("not used"), "{}", ran.out);
     }
 
