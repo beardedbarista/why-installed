@@ -44,6 +44,8 @@ hook/src/process.rs    find the apt process and its folder
 hook/src/main.rs       write one line, always exit 0
 cli/src/main.rs        run a command, print errors, set the exit code
 cli/src/args.rs        command-line parsing
+cli/src/clean.rs       make text safe to show on a terminal
+cli/src/terminal.rs    take the lines that wait in the terminal
 cli/src/error.rs       the Error enum
 cli/src/random.rs      random input for the tests
 cli/src/apt_log.rs     parse apt history logs

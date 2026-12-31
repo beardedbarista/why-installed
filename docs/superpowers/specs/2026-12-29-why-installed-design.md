@@ -374,6 +374,15 @@ damaged log entries, which is given only when there is no row.
 - A typed line that may not be what was meant is not saved. The prompt says why and
   asks again: one of more than 1,000 characters; one with a control character other
   than a tab, as from the arrow keys; and one that is not UTF-8.
+- Lines that already wait in the terminal are never a note. Right before the first
+  question it takes them and shows them under `Typed before the question, so not
+  used:`. After each line that it reads, and a moment of at most 50 ms for a pasted
+  block to arrive, it does the same under `Only one line can be a note, so these were
+  not used:`, so the shell does not run them. It shows 5 lines at most, 200 characters
+  of each, and counts the rest. Empty lines are dropped without a word. It stops after
+  1 MiB or half a second.
+- When it asks nothing, it touches nothing, and what was typed ahead goes to the
+  shell as usual.
 - A typed note never replaces one. If another was written while the prompt waited,
   it says so, shows that one and exits 0.
 - `--note TEXT` adds or replaces a note without asking. For a name that is not
@@ -397,16 +406,19 @@ unknown | apt install jq | folder unknown
 
 **Known limits**
 
-- Many copies at once, 40 or more, can get "database is locked". Nothing is lost.
-- It slows down with a very large number of installs: about half a second at 300 apt
-  runs a month, and 10 seconds at 1,500.
+- Many copies at once, 40 or more, can get "database is locked". Nothing that is
+  stored is lost, but a `--note` can be refused with an error, and must then be given
+  again.
+- It slows down with a very large number of installs: with one year of hook lines,
+  about half a second at 300 apt runs a month, and 10 seconds at 1,500. It gets slower
+  as the hook's log grows.
 - A terminal drops what goes past 4095 bytes of a typed line. If so much is then
   deleted before Enter that 1,000 characters or fewer are left, the note is saved
   short. That takes about 3,000 deletions in plain English, a few hundred in Chinese
   or Japanese, and a few dozen in a line of emoji, or one Ctrl-W on a very long word.
   `--note` has no such limit.
-- Pasting several lines at the prompt saves the first one that can be saved. The shell
-  gets the rest.
+- Half a line typed ahead without Enter comes first in the note. Lines that arrive
+  later than the short wait go to the shell.
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be
