@@ -16,6 +16,44 @@ x-tools: &tools
   environment:
     CARGO_TARGET_DIR: /work/.cache/target
 
+# One scenario of scripts/test-install.sh per fresh container. Apt needs the
+# network.
+x-install-test: &install-test
+  build: &install-build
+    context: .
+    target: install-test
+  image: why-installed-install-test
+  init: true
+  # The hook reads where apt was run from in /proc. That needs this capability,
+  # which root has on a real machine and Docker withholds by default.
+  cap_add:
+    - SYS_PTRACE
+  # One scenario crashes a program on purpose. A limit of exactly 1 keeps the
+  # host's crash handler out of it. At 0, a handler that is a pipe still runs.
+  # Apt closes every possible file before it starts a program, which takes long
+  # with Docker's high limit of open files.
+  ulimits:
+    core: 1
+    nofile: 1024
+  # A small disk of its own, which a scenario fills up.
+  tmpfs:
+    - /full:size=1m,mode=1777
+  volumes:
+    - ./dist:/work/dist:ro
+    - ./scripts:/work/scripts:ro
+
+# Some scenarios fill the disk that apt's logs are on.
+x-full-disk: &full-disk
+  tmpfs:
+    - /var/log/apt:size=1m,mode=755
+
+x-ubuntu-26: &ubuntu-26
+  build:
+    <<: *install-build
+    args:
+      TEST_UBUNTU: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+  image: why-installed-install-test-26
+
 services:
   check:
     <<: *tools
@@ -52,25 +90,13 @@ services:
       # The image's own Cargo folder is closed to the owner under regular Docker.
       CARGO_HOME: /tmp/cargo
 
-  # One scenario of scripts/test-install.sh per fresh container. Apt needs the
-  # network.
-  install-test:
-    build:
-      context: .
-      target: install-test
-    image: why-installed-install-test
-    init: true
-    # The hook reads where apt was run from in /proc. That needs this capability,
-    # which root has on a real machine and Docker withholds by default.
-    cap_add:
-      - SYS_PTRACE
-    # One scenario crashes a program on purpose. A limit of exactly 1 keeps the
-    # host's crash handler out of it. At 0, a handler that is a pipe still runs.
-    ulimits:
-      core: 1
-    # A small disk of its own, which a scenario fills up.
-    tmpfs:
-      - /full:size=1m,mode=1777
-    volumes:
-      - ./dist:/work/dist:ro
-      - ./scripts:/work/scripts:ro
+  install-test: *install-test
+
+  install-test-full:
+    <<: [*full-disk, *install-test]
+
+  install-test-26:
+    <<: [*ubuntu-26, *install-test]
+
+  install-test-26-full:
+    <<: [*full-disk, *ubuntu-26, *install-test]

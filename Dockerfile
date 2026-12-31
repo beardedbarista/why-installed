@@ -1,5 +1,7 @@
 # Everything that builds, checks and tests the project. Only Docker is needed.
 ARG UBUNTU=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+# The install tests run on each Ubuntu that compose.yaml names.
+ARG TEST_UBUNTU=$UBUNTU
 
 # The toolchain alone. `make update` runs here, so that it works when Cargo.lock
 # does not match the manifests, which the next stage cannot be built from.
@@ -56,9 +58,10 @@ ENV CARGO_NET_OFFLINE=true
 # A fresh machine for the install tests: an invented user with sudo, in the adm
 # group, and a project folder. Sudo keeps the caller's limit on core files, which
 # compose.yaml sets. It would otherwise set it to 0.
-FROM $UBUNTU AS install-test
+FROM $TEST_UBUNTU AS install-test
 RUN apt-get update \
- && apt-get install -y --no-install-recommends sudo \
+ && apt-get install -y --no-install-recommends \
+      sudo logrotate faketime aptitude python3-apt procps \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --shell /bin/bash --groups sudo,adm sam \
  && printf '%s\n' 'sam ALL=(ALL) NOPASSWD: ALL' 'Defaults rlimit_core=user' >/etc/sudoers.d/sam \

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Real apt installs with the hook, each scenario in a fresh Ubuntu container.
+# Real apt installs with the hook, each scenario in a fresh container of Ubuntu
+# 24.04, and some of 26.04 as well.
 # Run it with `make test-install`, which builds the hook first.
 #
 # Without arguments this runs on the host and only starts containers. With
@@ -8,40 +9,78 @@
 set -euo pipefail
 export LC_ALL=C
 
+# Which folder `why` then shows for installs that are awkward to tell apart.
+folder_scenarios=(quick-runs same-second failed-and-stopped six-at-once
+  clock-set-back aptitude new-logs full-disk-0 full-disk-40 full-disk-110)
 scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
   kinds automatic broken-log short-write deleted-folder import
-  zone no-date hanging-date why)
+  zone no-date hanging-date why "${folder_scenarios[@]}")
+scenarios_26=(record import "${folder_scenarios[@]}")
 
 # ---- on the host ----
 
-run_all() {
-  cd "$(dirname "${BASH_SOURCE[0]}")/.."
-  docker compose build install-test
+# run_scenarios UBUNTU SERVICE COUNTS SCENARIO...: runs each in a container of
+# SERVICE, prints what it said when it has ended, and writes to COUNTS how many
+# checks passed and failed.
+run_scenarios() {
+  local ubuntu=$1 service=$2 counts=$3
+  shift 3
 
-  local output passed=0 failed=0 scenario status
-  output=$(mktemp)
-  trap "rm -f '$output'" EXIT
-
-  for scenario in "${scenarios[@]}"; do
-    echo
-    echo "== $scenario"
+  local output passed=0 failed=0 scenario status full
+  output=$work/output-$ubuntu
+  for scenario in "$@"; do
+    full=''
+    [[ $scenario != full-disk-* ]] || full=-full
     status=0
-    docker compose run --rm -T install-test \
-      /work/scripts/test-install.sh --in-container "$scenario" </dev/null 2>&1 |
-      tee "$output" || status=$?
-    passed=$((passed + $(grep -c '^PASS ' "$output" || true)))
-    failed=$((failed + $(grep -c '^FAIL ' "$output" || true)))
+    docker compose run --rm -T "$service$full" \
+      /work/scripts/test-install.sh --in-container "$scenario" </dev/null \
+      >"$output" 2>&1 || status=$?
     # A scenario counts only if it reached its own last line.
     if ((status != 0)) || ! grep -qx "END $scenario" "$output"; then
-      echo "FAIL scenario $scenario ran to the end"
-      echo "  expected: the line 'END $scenario' and exit code 0"
-      echo "  found:    exit code $status"
-      failed=$((failed + 1))
+      {
+        echo "FAIL scenario $scenario ran to the end"
+        echo "  expected: the line 'END $scenario' and exit code 0"
+        echo "  found:    exit code $status"
+      } >>"$output"
     fi
+    passed=$((passed + $(grep -c '^PASS ' "$output" || true)))
+    failed=$((failed + $(grep -c '^FAIL ' "$output" || true)))
+    # The other Ubuntu prints too. One at a time, so that each is whole.
+    {
+      flock 9
+      echo
+      echo "== $scenario on Ubuntu $ubuntu"
+      cat "$output"
+    } 9>"$work/lock"
+  done
+  echo "$passed $failed" >"$counts"
+}
+
+run_all() {
+  cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  docker compose build install-test install-test-26
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+
+  # Side by side.
+  run_scenarios 24.04 install-test "$work/24" "${scenarios[@]}" &
+  run_scenarios 26.04 install-test-26 "$work/26" "${scenarios_26[@]}" &
+  wait
+
+  local passed=0 failed=0 counts more_passed more_failed
+  for counts in "$work/24" "$work/26"; do
+    # A side that ended early has written nothing.
+    if ! read -r more_passed more_failed <"$counts"; then
+      echo "FAIL the scenarios of one Ubuntu did not all run"
+      more_passed=0 more_failed=1
+    fi
+    passed=$((passed + more_passed))
+    failed=$((failed + more_failed))
   done
 
   echo
-  echo "test-install: $passed checks passed, $failed failed, in ${#scenarios[@]} scenarios"
+  echo "test-install: $passed checks passed, $failed failed, in ${#scenarios[@]} scenarios on 24.04 and ${#scenarios_26[@]} on 26.04"
   ((failed == 0 && passed > 0))
 }
 
@@ -105,10 +144,11 @@ log_lines() {
   sudo cat "$log" | wc -l
 }
 
-# read_fields LINE: sets version, time, offset, uid, folder and logged. A tab
-# would not do as the separator: `read` takes two of them for one.
+# read_fields LINE: sets version, time, offset, uid, position, folder and
+# logged. A tab would not do as the separator: `read` takes two of them for one.
 read_fields() {
-  IFS=$'\x1f' read -r version time offset uid folder logged <<<"${1//$'\t'/$'\x1f'}"
+  IFS=$'\x1f' read -r version time offset uid position folder logged \
+    <<<"${1//$'\t'/$'\x1f'}"
 }
 
 prepare() {
@@ -134,9 +174,17 @@ check_fake_ran() {
 # apt's log. SINCE is a time taken before the install.
 check_line() {
   local what=$1 number=$2 command=$3 since=$4
-  local version time offset uid folder logged
+  local version time offset uid position folder logged
   read_fields "$(sudo sed -n "${number}p" "$log")"
-  same "$what: format version" 2 "$version"
+  same "$what: format version" 3 "$version"
+  # The line break before the entry's Start-Date is where apt's log ended.
+  local ended
+  ended=$(awk -v want="Commandline: $command" '
+    /^Start-Date:/ { before = at - 1 }
+    $0 == want { found = before }
+    { at += length($0) + 1 }
+    END { print found }' "$history")
+  same "$what: size of apt's log before its entry" "$ended" "$position"
   same "$what: offset from UTC" 0 "$offset"
   same "$what: folder" /home/sam/web "$folder"
   same "$what: user ID is sam's" "$(id -u sam)" "$uid"
@@ -378,7 +426,7 @@ check_new_line() {
   local what=$1 before=$2 folder=$3 uid=$4 command=$5
   same "$what: lines added" 1 "$(($(log_lines) - before))"
   local logged_uid logged_folder logged_command
-  IFS=$'\x1f' read -r _ _ _ logged_uid logged_folder logged_command \
+  IFS=$'\x1f' read -r _ _ _ logged_uid _ logged_folder logged_command \
     <<<"$(sudo tail -n 1 "$log" | tr '\t' '\037')"
   # %b reads the escapes of the log format: \\ \t \n \xNN.
   if [[ $(printf '%b.' "$logged_folder") == "$folder." ]]; then
@@ -637,7 +685,7 @@ scenario_import() {
 # records OFFSET, and an import under UTC finds its folder and exact time.
 check_zone() {
   local what=$1 package=$2 want=$3
-  local version time offset uid folder logged start expected
+  local version time offset uid position folder logged start expected
   read_fields "$(sudo grep "apt-get install -y $package\$" "$log")"
   same "$what: offset in the hook's line" "$want" "$offset"
   start=$(awk -v RS= -v want="Commandline: apt-get install -y $package" \
@@ -687,10 +735,10 @@ replace_date() {
 
 # check_offsetless WHAT COMMAND: one line in the log, with an empty offset.
 check_offsetless() {
-  local version time offset uid folder logged
+  local version time offset uid position folder logged
   same "$1: lines in the hook log" 1 "$(log_lines)"
   read_fields "$(sudo cat "$log")"
-  same "$1: version, offset, folder and command" "2||/home/sam/web|$2" \
+  same "$1: version, offset, folder and command" "3||/home/sam/web|$2" \
     "$version|$offset|$folder|$logged"
 }
 
@@ -1019,6 +1067,342 @@ $prompt" "$out"
   check_why 'a removed package' 0 "$answer
   note:    to greet people
   It is not installed now." '' hello
+}
+
+# ---- which folder `why` shows ----
+
+# Each install here has a folder of its own, which holds a package of its own as
+# p.deb. So every run has the same user and command, and only the folder and the
+# package differ. That is the hardest case to tell apart.
+runs=/home/sam/runs
+
+# package NAME [POSTINST]: makes the package t-NAME in its folder.
+package() {
+  local built=/tmp/build/$1
+  mkdir -p "$runs/$1" "$built/DEBIAN"
+  printf '%s\n' "Package: t-$1" 'Version: 1' 'Architecture: all' \
+    'Maintainer: Sam <sam@example.com>' 'Description: made for a test' \
+    >"$built/DEBIAN/control"
+  if [[ -n ${2-} ]]; then
+    printf '#!/bin/sh\n%s\n' "$2" >"$built/DEBIAN/postinst"
+    chmod 755 "$built/DEBIAN/postinst"
+  fi
+  quietly dpkg-deb --root-owner-group -b "$built" "$runs/$1/p.deb"
+}
+
+# add NAME [OPTION...]: installs t-NAME from its folder, and gives apt's status.
+add() {
+  (cd "$runs/$1" && quietly sudo apt-get "${@:2}" install -y ./p.deb)
+}
+
+# must NAME [OPTION...]: the same, for an install that has to succeed.
+must() {
+  add "$@" || fail "installing t-$1" 'apt to succeed' 'it failed'
+}
+
+# The hook, and no log of the installs that built the image.
+start_folders() {
+  quietly sudo /work/scripts/hook.sh install
+  sudo rm -f "$history"
+}
+
+# folders_are WHAT NAME...: asks `why` about each t-NAME, with the database that
+# has been kept since the scenario began and with an empty one. It must show the
+# folder that the package was installed from. `!NAME` must show unknown, `-NAME`
+# must have no record, and `?NAME` may be any of these three, so it is only
+# never wrong.
+folders_are() {
+  local what=$1
+  shift
+  local which data item mode name shown wrong right unknown none empty
+  empty=$(mktemp -d)
+  for which in kept empty; do
+    data=/home/sam/.local/share
+    [[ $which == kept ]] || data=$empty
+    wrong=() right=0 unknown=0 none=0
+    for item in "$@"; do
+      mode=${item%%[[:alnum:]]*}
+      name=${item#"$mode"}
+      XDG_DATA_HOME=$data run_why "t-$name"
+      shown=$(sed -n 's/^  folder:  //p' <<<"$out")
+      if [[ $shown == "$runs/$name" ]]; then
+        right=$((right + 1))
+        [[ $mode == '' || $mode == '?' ]] || wrong+=("t-$name is known")
+      elif [[ $shown == unknown ]]; then
+        unknown=$((unknown + 1))
+        [[ $mode == '!' || $mode == '?' ]] || wrong+=("t-$name is unknown")
+      elif [[ -z $shown && $status == 1 && $out$err == *record* ]]; then
+        none=$((none + 1))
+        [[ $mode == '-' || $mode == '?' ]] || wrong+=("t-$name has no record")
+      else
+        wrong+=("t-$name: WRONG, exit $status, ${shown:-$out$err}")
+      fi
+    done
+    if ((${#wrong[@]} == 0)); then
+      pass "$what, $which database: $right right, $unknown unknown, $none without a record"
+    else
+      fail "$what, $which database" 'the folder of each install' "$(printf '%s; ' "${wrong[@]}")"
+    fi
+  done
+  rm -rf "$empty"
+}
+
+# Whether apt's last two entries started in one second.
+last_two_share_a_second() {
+  (($(grep '^Start-Date:' "$history" | tail -n 2 | uniq | wc -l) == 1))
+}
+
+scenario_quick-runs() {
+  start_folders
+  local number names=()
+  for number in {1..30}; do
+    package "q$number"
+    names+=("q$number")
+  done
+  local from
+  from=$(date +%s%N)
+  for number in {1..30}; do
+    must "q$number"
+  done
+  echo "30 installs in a row, $((($(date +%s%N) - from) / 30000000)) ms each," \
+    "$(grep '^Start-Date:' "$history" | uniq -d | wc -l) seconds with more than one start"
+  folders_are '30 quick installs' "${names[@]}"
+}
+
+# share_a_second WHAT PREFIX [OPTION...]: installs pairs, the second of each with
+# OPTION, until both entries of one start in the same second.
+share_a_second() {
+  local what=$1 prefix=$2 attempt names=()
+  shift 2
+  for attempt in {1..60}; do
+    package "${prefix}a$attempt"
+    package "${prefix}b$attempt"
+    names+=("${prefix}a$attempt" "${prefix}b$attempt")
+    must "${prefix}a$attempt"
+    must "${prefix}b$attempt" "$@"
+    if last_two_share_a_second; then
+      pass "$what: two installs started in one second, at pair $attempt"
+      folders_are "$what" "${names[@]}"
+      return
+    fi
+  done
+  fail "$what" 'two installs in one second' "none in $attempt pairs"
+}
+
+# The two cases that matching by the clock got wrong.
+scenario_same-second() {
+  start_folders
+  share_a_second 'one command from two folders' s
+  share_a_second 'another command in the same second' o -q
+}
+
+scenario_failed-and-stopped() {
+  start_folders
+  package first
+  must first
+  package bad 'exit 1'
+  if add bad >/dev/null; then
+    fail 'a package that fails' 'apt to fail' 'it succeeded'
+  fi
+  (cd /home/sam/web && quietly sudo apt-get purge -y t-bad)
+  folders_are 'a package that fails, then its removal' first bad
+
+  # Stopped after the hook, and before apt writes its entry.
+  echo 'DPkg::Pre-Install-Pkgs {"[ ! -e /tmp/stop-now ]";};' |
+    sudo tee /etc/apt/apt.conf.d/91stop >/dev/null
+  package stopped
+  package afterstop
+  touch /tmp/stop-now
+  if add stopped >/dev/null; then
+    fail 'a stopped run' 'apt to fail' 'it succeeded'
+  fi
+  rm /tmp/stop-now
+  same 'the stopped run left a line (lines from its folder)' 1 \
+    "$(sudo grep -c "$runs/stopped" "$log")"
+  must afterstop
+  folders_are 'stopped between hook and entry, then another' first bad -stopped afterstop
+
+  # Killed in the middle, with its entry begun.
+  package slow 'sleep 4'
+  package afterkill
+  add slow >/dev/null &
+  for _ in {1..100}; do
+    ! pgrep -f t-slow.postinst >/dev/null || break
+    sleep 0.1
+  done
+  sudo pkill -KILL -x apt-get || fail 'killing apt' 'a running apt-get' 'none'
+  sudo pkill -KILL -x dpkg || true
+  sudo pkill -KILL -f t-slow.postinst || true
+  wait || true
+  quietly sudo dpkg --configure -a
+  must afterkill
+  folders_are 'killed in the middle, then another' first bad -stopped afterstop slow afterkill
+}
+
+scenario_six-at-once() {
+  start_folders
+  local round one number names=()
+  for round in 1 2 3; do
+    for one in {1..6}; do
+      number=p$round$one
+      package "$number"
+      names+=("$number")
+    done
+    for one in {1..6}; do
+      must "p$round$one" -o DPkg::Lock::Timeout=60 >"/tmp/p$round$one" &
+    done
+    wait
+    cat /tmp/p"$round"?
+  done
+  folders_are 'six at once, three times' "${names[@]}"
+}
+
+scenario_clock-set-back() {
+  start_folders
+  local number names=()
+  package first
+  must first
+  for number in 1 2 3 4 5; do
+    package "c$number"
+    names+=("c$number")
+    (cd "$runs/c$number" &&
+      quietly sudo faketime -f "@2026-06-01 12:00:0$((9 - number))" apt-get install -y ./p.deb)
+  done
+  # Without this, a clock that was never moved would pass too.
+  same 'entries that apt dated by the clock that was set' 5 \
+    "$(grep -c '^Start-Date: 2026-06-01' "$history")"
+  same 'lines that the hook dated by it' 5 "$(sudo awk -F '\t' \
+    '$2 >= 1780315200 && $2 < 1780401600' "$log" | wc -l)"
+  folders_are 'the clock set back before each of five runs' first "${names[@]}"
+
+  package other
+  package afterother
+  must other -o Dir::Log::History=/tmp/other.log
+  must afterother
+  folders_are 'another log file, then the usual one' first -other afterother
+
+  package later
+  package last
+  must later -s
+  must later -d
+  (cd /home/sam/web && quietly sudo apt-get install -y t-first)
+  must last
+  folders_are 'simulated, download only, nothing to do, then another' first -later last
+}
+
+# Aptitude writes no command, so its installs get no folder.
+scenario_aptitude() {
+  quietly sudo apt-get update
+  start_folders
+  local number
+  for number in 1 2 3; do
+    package "a$number"
+    must "a$number"
+    (cd /home/sam/web && quietly sudo aptitude remove -y "t-a$number")
+  done
+  folders_are 'apt-get and aptitude in turn' a1 a2 a3
+
+  (cd /home/sam/web && quietly sudo aptitude install -y hello)
+  run_why hello
+  same 'installed by aptitude: exit code' 0 "$status"
+  same 'installed by aptitude: folder' unknown "$(sed -n 's/^  folder:  //p' <<<"$out")"
+  same "aptitude's entries have no command" 3 "$(grep -c '^Commandline:' "$history")"
+}
+
+rotate() {
+  sudo logrotate -f /etc/trial-rotate.conf
+}
+
+# Logs that are rotated, as Ubuntu does each month, only much faster.
+scenario_new-logs() {
+  start_folders
+  printf '%s\n' 'su root root' "$history {" ' rotate 12' ' compress' ' missingok' '}' |
+    sudo tee /etc/trial-rotate.conf >/dev/null
+
+  # The first install of each log is at position 0. Some of these are unknown,
+  # which ones depends on the seconds they fall in.
+  package first
+  must first
+  local number
+  for number in 1 2 3; do
+    package "r$number"
+    rotate
+    must "r$number"
+  done
+  package next
+  must next
+  folders_are 'a new log before each of three runs' '?first' '?r1' '?r2' '?r3' next
+  same 'the older logs are compressed (files)' 3 \
+    "$(find "${history%/*}" -name 'history.log.*.gz' | wc -l)"
+
+  # Apt goes on writing into the old log, so the next install is at position 0
+  # of a new one, and may be unknown. The one after it is not.
+  package during 'sleep 4'
+  package afterduring
+  package settled
+  add during >/dev/null &
+  for _ in {1..100}; do
+    ! pgrep -f t-during.postinst >/dev/null || break
+    sleep 0.1
+  done
+  rotate
+  wait || fail 'the install during which the log was rotated' 'apt to succeed' 'it failed'
+  must afterduring
+  must settled
+  folders_are 'rotated during an install, then two more' \
+    '?first' '?r1' '?r2' '?r3' next during '?afterduring' settled
+
+  # Between the hook and apt's entry.
+  printf 'DPkg::Pre-Install-Pkgs {"[ ! -e /tmp/rotate-now ] || %s";};\n' \
+    'logrotate -f /etc/trial-rotate.conf' | sudo tee /etc/apt/apt.conf.d/92rotate >/dev/null
+  package between
+  package afterbetween
+  touch /tmp/rotate-now
+  must between
+  rm /tmp/rotate-now
+  must afterbetween
+  folders_are 'rotated between hook and entry, then another' \
+    '?first' '?r1' '?r2' '?r3' next during '?afterduring' settled '!between' \
+    afterbetween
+}
+
+# full_disk LEFT: fills the disk that apt's log is on so that LEFT bytes of the
+# log's last page are free, tries two installs, frees it and installs two more.
+full_disk() {
+  local left=$1 size
+  start_folders
+  package first
+  must first
+  package fulla
+  package fullb
+  package space
+  package space2
+  size=$((4096 * 3 - left - $(stat -c %s "$history")))
+  { printf '\n' && head -c $((size - 2)) /dev/zero | tr '\0' x && printf '\n'; } |
+    sudo tee -a "$history" >/dev/null
+  sudo dd if=/dev/zero of="${history%/*}/fill" bs=4k 2>/dev/null || true
+  same 'the disk is full (KiB free)' 0 \
+    "$(df -k --output=avail "${history%/*}" | tail -n 1 | tr -d ' ')"
+  add fulla >/dev/null || true
+  add fullb >/dev/null || true
+  same "apt's log took only what was left (bytes)" $((4096 * 3)) "$(stat -c %s "$history")"
+  sudo rm "${history%/*}/fill"
+  must space
+  must space2
+  folders_are "a full disk with $left bytes left for two runs" \
+    first '?fulla' '?fullb' space space2
+}
+
+scenario_full-disk-0() {
+  full_disk 0
+}
+
+scenario_full-disk-40() {
+  full_disk 40
+}
+
+scenario_full-disk-110() {
+  full_disk 110
 }
 
 case "${1-}" in
