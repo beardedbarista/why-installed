@@ -1380,6 +1380,31 @@ End-Date: 2026-03-14  10:20:40
         assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
     }
 
+    /// The warning comes before the note is saved, so `why` stops there.
+    #[test]
+    fn says_that_a_note_was_not_saved_when_a_warning_cannot_be_written() {
+        let mut machine = Machine::new(LOG);
+        machine.paths.hook_log = machine.scratch.path().join("no-hook.log");
+        let person = Person {
+            input: &mut &b""[..],
+            at_terminal: false,
+            waiting: &mut |_| Vec::new(),
+        };
+        let failure = run(
+            &machine.paths,
+            Some("terraform"),
+            Some("for the lab"),
+            person,
+            &mut Vec::new(),
+            &mut Closed,
+        );
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "the note was not saved: nobody reads"
+        );
+        assert_eq!(machine.note("terraform"), None);
+    }
+
     #[test]
     fn counts_damaged_entries_only_when_there_is_no_record() {
         let machine = Machine::new(&format!("{LOG}\nStart-Date: never\n"));
