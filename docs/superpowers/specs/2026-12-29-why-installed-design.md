@@ -259,7 +259,9 @@ What is unknown instead:
   normally change once a month;
 - the last install of a log, if its hook ran in the second that its entry begins and the
   first entry of a newer log starts in that second;
-- the first install in a new log, if a run was stopped just before it.
+- the first install in a new log, if a run was stopped just before it;
+- installs made with `aptitude`, and with any other program whose entries in apt's log
+  have no command.
 
 Other limits:
 

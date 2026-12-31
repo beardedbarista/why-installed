@@ -82,9 +82,10 @@ sudo scripts/hook.sh install
 ```
 
 Installs, upgrades and removals you run with `apt`, `apt-get` or `aptitude` are
-then recorded in `/var/log/why-installed/hook.log`. Only root and the `adm` group
-can read it, because it holds folder names and commands. Nothing is sent over the
-network.
+then recorded in `/var/log/why-installed/hook.log`. Apt's log does not hold the
+command of an `aptitude` install, so `why` shows its command and folder as unknown.
+Only root and the `adm` group can read the hook's log, because it holds folder names
+and commands. Nothing is sent over the network.
 
 If you installed an older hook, delete its log with
 `sudo rm /var/log/why-installed/hook.log` and run both commands again. Its lines can no
