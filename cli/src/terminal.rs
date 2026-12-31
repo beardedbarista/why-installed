@@ -116,6 +116,13 @@ mod tests {
     }
 
     #[test]
+    fn reads_past_a_hundred_ends_in_a_row() {
+        let mut steps = Steps((0..100).map(|_| Ok(&b""[..])).collect());
+        steps.0.push(Ok(b"a line\n"));
+        assert_eq!(drain(&mut steps), b"a line\n");
+    }
+
+    #[test]
     fn stops_on_input_that_never_does() {
         let full = drain(&mut Endless(|| Ok(4_096)));
         assert_eq!(full.len(), 1 << 20);
