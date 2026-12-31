@@ -51,7 +51,9 @@ No note yet. Why did you install it? >
 
 Apt runs a small program, the hook, before each install, upgrade or removal. The
 hook finds the apt command that started it, and adds one line to a log: the time,
-the time zone, the user, the folder and the command. `why-installed import`, which
+the time zone, the user, how long apt's own log is, the folder and the command. That
+length is where apt will write its entry, so the two can be matched without guessing by
+the clock. `why-installed import`, which
 runs as you and not as root, combines that with apt's own logs and your bash
 history in a small database in your home folder.
 
@@ -70,9 +72,9 @@ which times are exact.
 
 ## Try it
 
-It has been tested in Ubuntu 24.04 containers with apt 2.8.4, not yet on an
-everyday machine. You need an x86-64 machine with Ubuntu 24.04, `make`, and Docker
-with Compose. Rust is not needed.
+It has been tested in Ubuntu 24.04 and 26.04 containers, not yet on an everyday
+machine. You need an x86-64 machine with one of those, `make`, and Docker with
+Compose. Rust is not needed.
 
 ```
 make build
@@ -84,8 +86,9 @@ then recorded in `/var/log/why-installed/hook.log`. Only root and the `adm` grou
 can read it, because it holds folder names and commands. Nothing is sent over the
 network.
 
-If you installed the hook before `import` existed, run both commands again. The older
-hook does not record the time zone, so `import` cannot use its folders.
+If you installed an older hook, delete its log with
+`sudo rm /var/log/why-installed/hook.log` and run both commands again. Its lines can no
+longer be read.
 
 To remove the hook and keep the log:
 

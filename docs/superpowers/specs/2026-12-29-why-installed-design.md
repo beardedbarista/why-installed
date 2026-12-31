@@ -132,15 +132,23 @@ SQLite. Later builds reuse that work.
    processes to the topmost one, because the lower one has moved to `/tmp`.
 3. If none is found, write nothing. This covers automatic updates and the
    graphical software centre, which have no meaningful folder.
-4. Append one line: format version, time, offset from UTC, user ID, folder, command.
+4. Append one line: format version, time, offset from UTC, user ID, position, folder,
+   command.
 
 The user ID comes from `SUDO_UID`, or the process owner if that is not set.
+
+The position is the size of `/var/log/apt/history.log` in bytes when the hook runs.
+Apt adds its entry at the end of that file after the hook has ended, so this is where
+the entry will start. The hook looks at the size once, before it reads the clock, and
+never at what the file holds. It writes 0 if there is no such file, and leaves the field
+empty if the size cannot be told for another reason or the path is not a regular file.
 
 Apt logs local time without its zone, so the hook records how far local time is
 from UTC. It asks `/usr/bin/date +%z`, with the `TZ` and `TZDIR` that apt gave it, for
 at most a second. If `date` is missing, fails or hangs, the offset is left empty and the
-rest of the line is still written. This is line version 2. Version 1 had no offset
-and can still be read.
+rest of the line is still written. This is line version 3. The lines of versions 1 and 2
+have no position, are no longer read and count as damaged. Nothing was released, and no
+installation is known.
 
 Backslashes, tabs, newlines and bytes that are not valid UTF-8 are escaped. The
 line is written with a single append.
@@ -183,62 +191,73 @@ creating duplicates.
 **Matching the hook to the apt log.** An unknown folder is acceptable, a wrong one is
 not, so an entry gets nothing when its line is in doubt.
 
-Clocks are compared, not converted times: what the clock showed when the hook ran,
-from its time and offset, and what apt wrote. That works after a move to another
-zone, and in the hour that repeats when clocks go back. For each apt entry, take the
-most recent hook line that is not later than the entry's start time. It counts only
-if all of this holds:
+Both logs hold whole seconds, so no rule that goes by the clock alone can be sure. An
+entry is matched by its place instead: the position in the hook's line is the byte at
+which the entry starts. An entry's position is that of the line break before its
+`Start-Date:`, counted in the bytes of the file. Clocks only say which log is meant.
+What the clock showed when the hook ran, from its time and offset, is compared with
+what apt wrote, which works after a move to another zone.
 
-- No other entry has used it. Every entry uses up its line, also one that upgraded or
-  removed something and installed nothing.
-- It is less than 30 minutes old. That is the smallest step clocks make for summer
-  time, so a longer gap could hide one.
-- It has the same command and user. If apt names no user, the line must be from user
-  0, which is what the hook writes for root.
-- No other line was written between it and the moment that apt then started. An
-  older line is never used instead: apt runs one install at a time, so it belongs to
-  another run.
-- No unused line with the same command and user seems up to an hour later than the
-  entry. The clocks may have gone back between the hook and apt.
+An entry ends at a blank line, or at the next line that starts with `Start-Date:`, since
+one that was never finished has no blank line after it. One with neither a package list
+nor an `End-Date` counts as damaged. While logrotate compresses a log, both
+`history.log.N` and `history.log.N.gz` exist. Only the first is read, and the second if
+the first has gone by then.
 
-A line without an offset does not say what the clock showed. It gives neither folder
-nor time. If it has the same command and user, and could be the entry's own in some
-time zone, the entry gets nothing from another line either.
+1. A hook line belongs to the first entry at its position that starts in the line's own
+   second or later, at most two days later. Of entries that start in the same second,
+   the one in the older log comes first.
+2. An entry gets nothing
+   - if it is at position 0 and more than one line belongs to it;
+   - if its own line is from the entry's own second, and any other entry at the same
+     position, whatever its user and command, starts within two days before or after;
+   - if its own line is from the entry's own second, and the first entry of a newer log
+     starts in that same second.
+3. Of the lines that belong to an entry, the last written is its own. If that one has
+   another user or command, the entry gets nothing. No earlier line is tried. If apt
+   names no user, the line must be from user 0, which is what the hook writes for root.
+4. An entry without a position gets nothing. A line without an offset at the entry's
+   position, or a line without a position, makes the entry unknown if it has the
+   entry's user and command and its time is within three days of the entry's.
+5. An entry without a command gets nothing. Aptitude writes none.
+6. The exact time and offset are taken only if the line is less than 30 minutes older
+   than the start, the smallest step clocks make for summer time. Otherwise the folder
+   counts, and the time is worked out as without a line.
 
-What this cannot settle:
+What can still be wrong. Each needs the same user and command, from another folder:
 
-- If the hook failed to write the line of an install, an unused line of the same
-  command and user from less than 30 minutes before, on the clock, can take its
-  place.
-- If the clocks go forward by 30 minutes or more, or back by up to an hour, between
-  the hook and apt's entry, the folder is unknown.
+- After a stopped run, which is a normal event, one fault is enough: the next hook
+  fails, or the clock is set back between that hook and its entry.
+- A hook fails, and a new log is begun around the same second.
+- New logs are begun both between runs and between a hook and its own entry, seconds
+  apart, or a question waits for over two days while new logs are begun.
+- The clock is set back together with a new log, at the same position.
+- Two programs write at one moment without apt's lock, which aptitude gives up.
+- Someone edits apt's log by hand so that another entry lands on the same byte.
 
-Accepted as too unlikely to be worth a fix:
+A wrong folder once saved is never replaced. The time, not the folder, can be up to an
+hour off if clocks go back while a question waits.
 
-- Which lines are used is worked out from the logs that still exist. So if the hook
-  failed to write the line of an install, the same command ran less than 30 minutes
-  before it, and the entry of that earlier run is in an older log that is now gone
-  while the install's own log is still there, the next import can give the install the
-  earlier run's folder and time zone. Ubuntu starts a new log each month and keeps 12
-  old ones, so this takes about a year, unless someone deletes a log. A fix would save
-  the used lines in the database.
-- After clocks go back, for summer time, a move west or by hand, the same command can
-  run again when the clock shows nearly the same time as the first time. If the two
-  are closer than the time between the hook and apt's entry, either install can get
-  the other's folder and time. That is usually a second or so, but longer if a
-  package has slow steps or asks questions before it is installed.
-- If the clocks go back by more than an hour in the moment between the hook and apt's
-  entry, an unused line of the same command and user from less than 30 minutes before,
-  on the new clock, can give the install a wrong folder and time.
+What is unknown instead:
+
+- an install during which a new log was begun, after its hook and before its entry;
+- one that waited over two days at a question;
+- one whose hook failed;
+- the first install in a new log, if a run was stopped just before it, or if the first
+  entries of two logs are less than two days apart, such as an install on 31 December
+  as the only one in its log and then one on 1 January. Logs normally change once a
+  month.
+
+Other limits:
+
 - Whether a logged command is long enough to have been cut is counted after each
   unreadable byte became three. So a short command with many bytes that are not UTF-8
   can match a longer one that starts the same.
 - On Ubuntu 26.04, `date` is a different program and reads some unusual time zone
   settings differently from apt: a `TZ` such as `EST5EDT` or `CET-1CEST`, a zone name
   in the wrong case, or a `TZDIR` that is missing or has other zone files. The hook
-  then records a wrong offset, so the time can be wrong, and so can the folder of a
-  command run more than once. If this ever matters, start with how the hook asks for
-  the offset (section 6).
+  then records a wrong offset, so the time can be wrong. If this ever matters, start
+  with how the hook asks for the offset (section 6).
 - `date +%z` leaves out seconds. With a made-up `TZ` whose offset has seconds, the
   time can be up to 59 seconds wrong. No zone now in use has such an offset.
 
@@ -285,7 +304,8 @@ with an earlier time, or with no time when the saved one has a time, does not
 replace it. Between two commands without times, the one saved last is kept.
 
 Apt writes local time without its zone. If a hook line with an offset matches, the
-time is exact, and the offset is stored with it. Otherwise the time assumes the zone
+time is exact, and the offset is stored with it, unless the line was 30 minutes or more
+old when apt started. Otherwise the time assumes the zone
 that the computer has at the first import, and the offset is empty. If clocks in that
 zone skipped the time, it stays unknown until an import in another zone. An exact time
 replaces an assumed one, never the reverse. Apt's own text is stored too and tells
@@ -409,9 +429,12 @@ unknown | apt install jq | folder unknown
 - Many copies at once, 40 or more, can get "database is locked". Nothing that is
   stored is lost, but a `--note` can be refused with an error, and must then be given
   again.
-- It slows down with a very large number of installs: with one year of hook lines,
-  about half a second at 300 apt runs a month, and 10 seconds at 1,500. It gets slower
-  as the hook's log grows.
+- Each time, it reads all of both logs, so it gets slower as they grow. With one year
+  of them, `import` takes about 0.2 seconds at 300 apt runs a month, and under a
+  second at 1,500.
+- The diary shows runs of one command that started in the same second as one block,
+  under one folder, even if they were run from different folders. `why PACKAGE` shows
+  each package's own.
 - A terminal drops what goes past 4095 bytes of a typed line. If so much is then
   deleted before Enter that 1,000 characters or fewer are left, the note is saved
   short. That takes about 3,000 deletions in plain English, a few hundred in Chinese
@@ -524,7 +547,8 @@ used, so everyone and CI get the same compiler.
 | `make build` | The two finished programs, copied to `dist/` | None |
 | `make update` | Changes `Cargo.lock` after a version change | Yes, for crates.io |
 
-- **Base image:** `ubuntu:24.04` with the Rust toolchain added. The official Rust
+- **Base image:** `ubuntu:24.04` with the Rust toolchain added. Some install tests
+  also run on `ubuntu:26.04`. The official Rust
   image is Debian-based, and a program built against a newer system library may
   not start on Ubuntu 24.04.
 - **Pinning:** base images by digest, Rust by exact version, and crates by
@@ -546,6 +570,8 @@ Code is written test-first.
 - **Export:** a note containing a newline and a package name stays a comment.
 - **Hook safety (install test):** apt still succeeds when the hook is missing,
   crashes or hangs.
+- **Matching:** random histories with known truth, looked at after every event, and
+  real installs that are awkward to tell apart, on Ubuntu 24.04 and 26.04.
 - **Full circle (install test):** install a package from a project folder, check
   that `why` reports that folder, export, then rebuild a clean container from the
   list and compare.
@@ -561,15 +587,23 @@ machine.
 
 ## 12. Not yet verified
 
-**Confirmed on 2026-12-30** by `make test-install`, in a throwaway Ubuntu 24.04
-container with apt 2.8.4 under rootless Docker, not on the owner's machine:
+**Confirmed on 2026-12-31** by `make test-install`, in throwaway Ubuntu 24.04
+containers with apt 2.8.4 and Ubuntu 26.04 containers with apt 3.2.1, under rootless
+Docker, not on the owner's machine:
 
 - During real installs with `sudo apt-get install` and `sudo apt install`, apt ran
   its hooks from `/tmp`, and the hook recorded the folder the command was run
   from, the user and the command. The command equalled `Commandline:` in apt's
   log.
 - When the hooks ran, apt's log did not yet hold the `Start-Date` of that
-  install. The hook's time, in whole seconds, was not later than it.
+  install. The hook's time, in whole seconds, was not later than it, and its
+  position was that of apt's entry.
+- `why` showed no wrong folder for quick runs in a row and six at a time, two runs in
+  one second, failing, stopped and killed installs, a clock set back, another log
+  file, aptitude, rotated logs and a full disk.
+
+On Ubuntu 24.04 alone:
+
 - The install succeeded with the hook missing, killed by a signal, exiting
   non-zero and sleeping for 60 seconds. Sleeping added about 2 seconds.
 - A real `sudo aptitude install` was recorded correctly. Its interactive screen
