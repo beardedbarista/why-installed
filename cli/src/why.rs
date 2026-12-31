@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::Failure;
 use crate::clean::clean;
-use crate::error::Error;
+use crate::error::{Cause, Error};
 use crate::import::{self, Paths};
 use crate::store::{Install, Source, Store};
 use crate::system;
@@ -283,7 +283,8 @@ fn say_damaged(skipped: usize, err: &mut dyn Write) -> Result<(), Failure> {
 /// # Errors
 ///
 /// If the database or `dpkg-query` fails, the note cannot be read, or output
-/// cannot be written.
+/// cannot be written. With a note to save, whatever fails before it is saved is
+/// an [`Error::NoteNotSaved`].
 pub fn run(
     paths: &Paths,
     package: Option<&str>,
@@ -292,21 +293,82 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Failure> {
+    let (mut store, skipped, found) = match look_up(paths, package, note, err) {
+        Ok(looked_up) => looked_up,
+        // Said here, once, for every way to fail before the note is saved.
+        Err(cause) if note.is_some() => return Err(Error::NoteNotSaved { cause }.into()),
+        Err(cause) => return Err(cause),
+    };
+    match found {
+        Some(found) => one(&mut store, found, note, person, skipped, out, err),
+        None => diary(&store, skipped, out, err),
+    }
+}
+
+/// What is known about the package asked for, before it is answered.
+struct Found<'a> {
+    /// As it was asked for.
+    asked: &'a str,
+    name: &'a str,
+    rows: Vec<Dated>,
+    installed: bool,
+    note: Option<String>,
+    /// Installed, recorded or noted, so not a misspelling.
+    known: bool,
+}
+
+/// All that `why` does before it answers: opens the database, saves what the
+/// logs say, looks up the package asked for, as `name` or `name:arch`, and
+/// saves a note that was given. Returns the database, how many damaged entries
+/// were left out, and what was found if a package was asked for.
+fn look_up<'a>(
+    paths: &Paths,
+    package: Option<&'a str>,
+    note: Option<&str>,
+    err: &mut dyn Write,
+) -> Result<(Store, usize, Option<Found<'a>>), Cause> {
     let mut store = Store::open(&paths.database)?;
     let report = import::refresh_to_answer(&mut store, paths)?;
     for warning in &report.warnings {
         writeln!(err, "why-installed: warning: {warning}")?;
     }
-    match package {
-        Some(package) => one(&mut store, package, note, person, report.skipped, out, err),
-        None => diary(&store, report.skipped, out, err),
+    let Some(asked) = package else {
+        return Ok((store, report.skipped, None));
+    };
+    let (name, arch) = match asked.split_once(':') {
+        Some((name, arch)) => (name, Some(arch).filter(|&arch| arch != "all")),
+        None => (asked, None),
+    };
+    let history = store
+        .history(name)?
+        .into_iter()
+        .map(|install| dated(&store, install))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = counted(history, arch);
+    let installed = system::is_installed(name, arch)?;
+    let mut text = store.note(name)?;
+    // A name that is none of these is most likely misspelled.
+    let known = installed || !rows.is_empty() || text.is_some();
+    if let Some(new) = note.filter(|_| known) {
+        let new = new.trim();
+        store.set_note(name, new)?;
+        text = Some(new.to_string());
     }
+    let found = Found {
+        asked,
+        name,
+        rows,
+        installed,
+        note: text,
+        known,
+    };
+    Ok((store, report.skipped, Some(found)))
 }
 
-/// Answers for the package asked for, as `name` or `name:arch`.
+/// Answers for the package asked for, and asks for a note if there is none.
 fn one(
     store: &mut Store,
-    asked: &str,
+    found: Found,
     note: Option<&str>,
     person: Person,
     skipped: usize,
@@ -318,29 +380,14 @@ fn one(
         at_terminal,
         waiting,
     } = person;
-    let (name, arch) = match asked.split_once(':') {
-        Some((name, arch)) => (name, Some(arch).filter(|&arch| arch != "all")),
-        None => (asked, None),
-    };
-    let history = store
-        .history(name)?
-        .into_iter()
-        .map(|install| dated(store, install))
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = counted(history, arch);
-    let installed = system::is_installed(name, arch)?;
-    let mut text = store.note(name)?;
-    // A name that is none of these is most likely misspelled.
-    let known = installed || !rows.is_empty() || text.is_some();
-    if let Some(new) = note.filter(|_| known) {
-        let new = new.trim();
-        store
-            .set_note(name, new)
-            .map_err(|error| Error::NoteNotSaved {
-                cause: error.into(),
-            })?;
-        text = Some(new.to_string());
-    }
+    let Found {
+        asked,
+        name,
+        rows,
+        installed,
+        note: text,
+        known,
+    } = found;
     let automatic = rows
         .first()
         .is_some_and(|row| row.install.automatic == Some(true));
@@ -1241,6 +1288,96 @@ End-Date: 2026-03-14  10:20:40
             failure.unwrap_err().to_string(),
             "the note was not saved: it could not be read: it broke"
         );
+    }
+
+    /// Ways for `why` to fail before it gets to the note.
+    fn broken_machines() -> Vec<(&'static str, Machine)> {
+        let newer = Machine::new(LOG);
+        newer.store();
+        sql(&newer, "PRAGMA user_version = 99");
+        let garbage = Machine::new(LOG);
+        std::fs::write(
+            &garbage.paths.database,
+            "no database, but long enough to tell",
+        )
+        .unwrap();
+        let folder = Machine::new(LOG);
+        std::fs::create_dir(&folder.paths.database).unwrap();
+        // A saved fact that cannot be read, so that looking the package up fails.
+        let unreadable = Machine::new(LOG);
+        unreadable.asked("terraform");
+        sql(&unreadable, "UPDATE installs SET uid = -1");
+        vec![
+            ("a newer database", newer),
+            ("not a database", garbage),
+            ("a folder", folder),
+            ("a lookup that fails", unreadable),
+        ]
+    }
+
+    fn sql(machine: &Machine, sql: &str) {
+        rusqlite::Connection::open(&machine.paths.database)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    /// Whatever stops `why` before the note is saved, the note was not saved.
+    /// Without a note to save, the error is the same, and says nothing of one.
+    #[test]
+    fn says_that_a_given_note_was_not_saved_whatever_stopped_it() {
+        for (name, machine) in broken_machines() {
+            let plain = machine.asked("terraform");
+            assert_eq!((plain.code, plain.out.as_str()), (2, ""), "{name}");
+            assert!(
+                plain.err.starts_with("cannot use "),
+                "{name}: {}",
+                plain.err
+            );
+            let noted = machine.ran(Some("terraform"), Some("for the lab"), false, b"");
+            assert_eq!((noted.code, noted.out.as_str()), (2, ""), "{name}");
+            assert_eq!(
+                noted.err,
+                format!("the note was not saved: {}", plain.err),
+                "{name}"
+            );
+        }
+    }
+
+    /// Output that cannot be written.
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("nobody reads"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The note is saved by then, so to say that it was not would be false.
+    #[test]
+    fn says_nothing_of_the_note_when_only_the_answer_cannot_be_written() {
+        let machine = Machine::new(LOG);
+        let person = Person {
+            input: &mut &b""[..],
+            at_terminal: false,
+            waiting: &mut |_| Vec::new(),
+        };
+        let mut err = Vec::new();
+        let failure = run(
+            &machine.paths,
+            Some("terraform"),
+            Some("for the lab"),
+            person,
+            &mut Closed,
+            &mut err,
+        );
+        assert_eq!(failure.unwrap_err().to_string(), "nobody reads");
+        assert_eq!(err, b"");
+        assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
     }
 
     #[test]

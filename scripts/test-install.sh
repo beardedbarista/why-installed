@@ -1113,6 +1113,19 @@ $prompt" "$out"
   chmod 600 "$database"
   same 'a note on a read-only database: the old one stays' 'to greet people' "$(note_of hello)"
 
+  # A dpkg-query that fails, so that the package cannot be looked up.
+  mkdir -p /tmp/fake-dpkg
+  printf '#!/bin/sh\nexit 1\n' >/tmp/fake-dpkg/dpkg-query
+  chmod +x /tmp/fake-dpkg/dpkg-query
+  PATH=/tmp/fake-dpkg:$PATH run_why hello --note another
+  same 'a note with a failing lookup: exit code' 2 "$status"
+  if [[ $err == 'why-installed: the note was not saved: the command `dpkg-query '* ]]; then
+    pass 'a note with a failing lookup: says that it was not saved'
+  else
+    fail 'a note with a failing lookup: says so' 'the note was not saved: ...' "$err"
+  fi
+  same 'a note with a failing lookup: the old one stays' 'to greet people' "$(note_of hello)"
+
   check_killed_upgrades
   check_full_upgrade "$answer"
 
