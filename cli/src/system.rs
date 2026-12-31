@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use crate::clean::clean;
 use crate::error::{Cause, Error};
 
 /// The names of the packages that are installed now, without architectures.
@@ -96,7 +97,7 @@ fn run(program: &str, args: &[&OsStr]) -> Result<Vec<u8>, Error> {
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(failed(
-            format!("it stopped with {}: {}", output.status, said.trim()).into(),
+            format!("it stopped with {}: {}", output.status, clean(said.trim())).into(),
         ));
     }
     Ok(output.stdout)
@@ -180,6 +181,16 @@ mod tests {
 
         let error = run("no-such-program", &[]).unwrap_err().to_string();
         assert!(error.contains("`no-such-program`"), "{error}");
+    }
+
+    #[test]
+    fn writes_out_what_another_program_said() {
+        let script = "printf 'a\\033[2J\\nb' >&2; exit 1";
+        let error = run("sh", &[OsStr::new("-c"), OsStr::new(script)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.ends_with(": a\\u{1b}[2J\\nb"), "{error:?}");
+        assert!(!error.contains(char::is_control), "{error:?}");
     }
 
     #[test]
