@@ -355,7 +355,8 @@ fn one(
 
 /// The most characters that a typed note can have. A terminal drops what goes
 /// past 4095 bytes of a line without a word, and deleting some of it then hides
-/// that. At this limit, some 3,000 would have to be deleted for that.
+/// that. The lower this limit is, the more must be deleted for that: some 3,000
+/// characters of plain English, and fewer of wider ones.
 const LONGEST_TYPED: usize = 1_000;
 
 /// Why a typed line cannot be saved, or else the note in it, without the spaces
@@ -1030,7 +1031,13 @@ End-Date: 2026-03-14  10:20:40
     #[test]
     fn asks_again_for_a_note_it_cannot_save_as_typed() {
         let long = vec![b'y'; 1_001];
+        // Cut inside a character, so that it is too long and not UTF-8 as well.
+        let cut = [vec![b'y'; 1_000], b"\xf0\x9f".to_vec()].concat();
         let cases: &[(&[u8], &str)] = &[
+            (
+                &cut,
+                "a typed note can have 1,000 characters at most. Use --note for a longer one.",
+            ),
             (
                 &long,
                 "a typed note can have 1,000 characters at most. Use --note for a longer one.",
