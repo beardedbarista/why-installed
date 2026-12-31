@@ -277,7 +277,7 @@ pub fn run(
     err: &mut dyn Write,
 ) -> Result<u8, Failure> {
     let mut store = Store::open(&paths.database)?;
-    let report = import::refresh(&mut store, paths)?;
+    let report = import::refresh_to_answer(&mut store, paths)?;
     for warning in &report.warnings {
         writeln!(err, "why-installed: warning: {warning}")?;
     }
@@ -449,10 +449,10 @@ fn diary(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{Answer, Dated, Person, counted, render, render_diary, run};
-    use crate::import::Paths;
+    use crate::import::{Paths, import_all};
     use crate::scratch::Scratch;
     use crate::store::{Install, Source, Store};
 
@@ -855,6 +855,53 @@ End-Date: 2026-03-14  10:20:40
                 ran.err
             );
         }
+    }
+
+    /// Makes every write to `table` fail, as a full disk would.
+    fn refuse_writes(machine: &Machine, table: &str) {
+        machine.store();
+        rusqlite::Connection::open(&machine.paths.database)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER full BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn answers_from_what_is_stored_when_new_installs_cannot_be_saved() {
+        let machine = Machine::new(LOG);
+        machine.typed("jq", None);
+        refuse_writes(&machine, "installs");
+        for package in [Some("jq"), None] {
+            let ran = machine.ran(package, None, false, b"");
+            assert_eq!(ran.code, 0, "{}", ran.err);
+            assert!(ran.out.contains("apt install it"), "{}", ran.out);
+            assert_eq!(ran.err.lines().count(), 1, "{}", ran.err);
+            assert!(
+                ran.err.starts_with(
+                    "why-installed: warning: new installs could not be saved, so this \
+                     may be out of date: "
+                ),
+                "{}",
+                ran.err
+            );
+            assert!(ran.err.contains("disk is full"), "{}", ran.err);
+        }
+        // `import` has nothing to answer, so it fails.
+        let mut store = machine.store();
+        let installed = BTreeSet::new();
+        assert!(import_all(&mut store, &machine.paths, &installed).is_err());
+    }
+
+    #[test]
+    fn fails_when_the_note_asked_for_cannot_be_saved() {
+        let machine = Machine::new(LOG);
+        refuse_writes(&machine, "notes");
+        let ran = machine.ran(Some("terraform"), Some("for the lab"), false, b"");
+        assert_eq!((ran.code, ran.out.as_str()), (2, ""));
+        assert!(ran.err.contains("disk is full"), "{}", ran.err);
     }
 
     #[test]

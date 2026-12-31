@@ -222,6 +222,31 @@ fn bare(command: &str) -> String {
     command.replace(['"', '\'', '\r', '\n'], "")
 }
 
+/// What apt's logs and the hook's log say was installed.
+fn logged_installs(
+    store: &Store,
+    paths: &Paths,
+    report: &mut Report,
+) -> Result<Vec<Install>, Error> {
+    let entries = apt_entries(&paths.apt_logs, report);
+    let hooks = hook_lines(&paths.hook_log, report);
+
+    let mut timed = Vec::new();
+    for entry in entries {
+        let clocks = Clocks {
+            wall: store.read_as_utc(&entry.start_local)?,
+            local: store.to_epoch(&entry.start_local)?,
+        };
+        timed.push((clocks, entry));
+    }
+    let matched = match_folders(&timed, &hooks);
+    Ok(timed
+        .iter()
+        .zip(matched)
+        .flat_map(|((_, entry), matched)| logged(entry, &matched))
+        .collect())
+}
+
 /// Saves what apt's logs and the hook's log say.
 ///
 /// # Errors
@@ -233,24 +258,30 @@ pub fn refresh(store: &mut Store, paths: &Paths) -> Result<Report, Error> {
         skipped: 0,
         warnings: Vec::new(),
     };
-    let entries = apt_entries(&paths.apt_logs, &mut report);
-    let hooks = hook_lines(&paths.hook_log, &mut report);
-
-    let mut timed = Vec::new();
-    for entry in entries {
-        let clocks = Clocks {
-            wall: store.read_as_utc(&entry.start_local)?,
-            local: store.to_epoch(&entry.start_local)?,
-        };
-        timed.push((clocks, entry));
-    }
-    let matched = match_folders(&timed, &hooks);
-    let installs: Vec<Install> = timed
-        .iter()
-        .zip(matched)
-        .flat_map(|((_, entry), matched)| logged(entry, &matched))
-        .collect();
+    let installs = logged_installs(store, paths, &mut report)?;
     report.added = store.save(&installs)?;
+    Ok(report)
+}
+
+/// As [`refresh`], for a command that can still answer from what is stored:
+/// installs that cannot be saved are a warning.
+///
+/// # Errors
+///
+/// If the database fails in another way.
+pub fn refresh_to_answer(store: &mut Store, paths: &Paths) -> Result<Report, Error> {
+    let mut report = Report {
+        added: 0,
+        skipped: 0,
+        warnings: Vec::new(),
+    };
+    let installs = logged_installs(store, paths, &mut report)?;
+    match store.save(&installs) {
+        Ok(added) => report.added = added,
+        Err(error) => report.warnings.push(format!(
+            "new installs could not be saved, so this may be out of date: {error}"
+        )),
+    }
     Ok(report)
 }
 
