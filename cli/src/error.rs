@@ -118,6 +118,10 @@ mod tests {
                 },
                 format!("cannot use {shown}: unable to open {shown}"),
             ),
+            (
+                Error::NoteNotSaved { cause: cause() },
+                format!("the note was not saved: unable to open {shown}"),
+            ),
         ] {
             assert_eq!(error.to_string(), message);
         }

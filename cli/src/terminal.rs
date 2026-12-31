@@ -68,7 +68,7 @@ fn drain_within(source: &mut dyn Read, longest: Duration) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, ErrorKind, Read};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{drain, drain_within};
 
@@ -91,6 +91,27 @@ mod tests {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             (self.0)()
         }
+    }
+
+    /// Nothing ever arrives for a long while. Then the next read would block, so
+    /// that a missing limit fails the test instead of hanging it.
+    struct Never(Instant);
+
+    impl Read for Never {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if self.0.elapsed() < Duration::from_secs(30) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// The program's own time limit, not one that a test chose.
+    #[test]
+    fn gives_up_by_itself_when_nothing_ever_arrives() {
+        let start = Instant::now();
+        assert_eq!(drain(&mut Never(start)), b"");
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
