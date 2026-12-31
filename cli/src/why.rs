@@ -402,7 +402,8 @@ fn set_aside(
     writeln!(out, "{heading}")?;
     for line in lines.by_ref().take(SHOWN_LINES) {
         let start: String = line.chars().take(SHOWN_CHARS).collect();
-        writeln!(out, "  {}", clean(&start))?;
+        let cut = if start.len() < line.len() { "..." } else { "" };
+        writeln!(out, "  {}{cut}", clean(&start))?;
     }
     let more = lines.count();
     if more > 0 {
@@ -1270,7 +1271,7 @@ End-Date: 2026-03-14  10:20:40
 
         let long: &'static [u8] = format!("{}tail\n", "\u{e9}".repeat(200)).leak().as_bytes();
         let (ran, _) = machine.ran_ahead("terraform", b"\n", &[long]);
-        let end = format!("{BEFORE}  {}\n{PROMPT}", "\u{e9}".repeat(200));
+        let end = format!("{BEFORE}  {}...\n{PROMPT}", "\u{e9}".repeat(200));
         assert!(ran.out.ends_with(&end), "{}", ran.out);
 
         // Empty lines alone are not worth a word.

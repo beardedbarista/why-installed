@@ -378,9 +378,9 @@ damaged log entries, which is given only when there is no row.
   question it takes them and shows them under `Typed before the question, so not
   used:`. After each line that it reads, and a moment of at most 50 ms for a pasted
   block to arrive, it does the same under `Only one line can be a note, so these were
-  not used:`, so the shell does not run them. It shows 5 lines at most, 200 characters
-  of each, and counts the rest. Empty lines are dropped without a word. It stops after
-  1 MiB or half a second.
+  not used:`, so the shell does not run them. It shows 5 lines at most and counts the
+  rest. One of more than 200 characters is cut there and ends in `...`. Empty lines
+  are dropped without a word. It stops after 1 MiB or half a second.
 - When it asks nothing, it touches nothing, and what was typed ahead goes to the
   shell as usual.
 - A typed note never replaces one. If another was written while the prompt waited,
