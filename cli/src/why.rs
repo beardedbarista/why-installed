@@ -62,7 +62,8 @@ fn either_failed(one: Option<bool>, other: Option<bool>) -> Option<bool> {
 /// The rows of one package that count, in the order given. Its row from bash
 /// history does not if apt's logs have one. With an architecture other than
 /// `all`, only its rows and those of an unknown one do. One run that installed
-/// for two architectures is one install.
+/// for two architectures is one install. Rows from two folders, or from one and
+/// an unknown one, are of two runs.
 #[must_use]
 pub fn counted(rows: Vec<Dated>, arch: Option<&str>) -> Vec<Dated> {
     let logged = rows.iter().any(|row| row.install.source == Source::AptLog);
@@ -80,12 +81,13 @@ pub fn counted(rows: Vec<Dated>, arch: Option<&str>) -> Vec<Dated> {
             row.install.local_time.clone(),
             row.install.time,
             row.install.command.clone(),
+            // Runs of one command in one second can come from two folders.
+            row.install.folder.clone(),
         );
         let place = *runs.entry(run).or_insert(kept.len());
         match kept.get_mut(place) {
             Some(Dated { install, .. }) => {
                 install.automatic = both_automatic(install.automatic, row.install.automatic);
-                install.folder = install.folder.take().or(row.install.folder);
                 install.failed = either_failed(install.failed, row.install.failed);
             }
             None => kept.push(row),
@@ -761,15 +763,18 @@ mod tests {
         first.install.automatic = Some(true);
         let mut second = terraform();
         second.install.arch = Some("i386".to_string());
-        second.install.folder = Some("/home/sam/web".to_string());
         let rows = counted(vec![first.clone(), second.clone()], None);
         assert_eq!(rows.len(), 1);
         // The command named one of them, so it did not merely come along.
         assert_eq!(rows[0].install.automatic, Some(false));
-        assert_eq!(rows[0].install.folder.as_deref(), Some("/home/sam/web"));
         second.install.automatic = None;
         let rows = counted(vec![first.clone(), second.clone()], None);
         assert_eq!(rows[0].install.automatic, None);
+
+        // One from another folder, or an unknown one, is another run.
+        let mut elsewhere = second.clone();
+        elsewhere.install.folder = Some("/home/sam/web".to_string());
+        assert_eq!(counted(vec![first.clone(), elsewhere], None).len(), 2);
 
         second.install.command = Some("apt install terraform:i386".to_string());
         assert_eq!(counted(vec![first, second], None).len(), 2);
@@ -2072,13 +2077,13 @@ End-Date: 2026-03-14  10:20:40
         }
     }
 
-    /// The diary of two runs of one command in one second, which installed `one`
-    /// and `two`. Each has a hook line from its folder, if it is given one.
-    fn diary_of_one_second(folders: [Option<&str>; 2]) -> String {
+    /// Two runs of one command in one second, which installed what is listed.
+    /// Each has a hook line from its folder, if it is given one.
+    fn runs_of_one_second(installs: [&str; 2], folders: [Option<&str>; 2]) -> Machine {
         let wall = DAY + 600;
         let start = format!("{}:00", clock(wall)).replacen(' ', "  ", 1);
         let (mut apt, mut hooks) = (String::new(), Vec::new());
-        for (package, folder) in ["one", "two"].into_iter().zip(folders) {
+        for (installed, folder) in installs.into_iter().zip(folders) {
             if let Some(folder) = folder {
                 let line = hook::HookLine {
                     time: wall,
@@ -2092,15 +2097,48 @@ End-Date: 2026-03-14  10:20:40
             }
             apt.extend([format!(
                 "\nStart-Date: {start}\nCommandline: apt install ./p.deb\n\
-                 Requested-By: sam (1000)\nInstall: {package}:amd64 (1.0)\n\
+                 Requested-By: sam (1000)\nInstall: {installed}\n\
                  End-Date: {start}\n"
             )]);
         }
         let machine = Machine::new(&apt);
         std::fs::write(&machine.paths.hook_log, &hooks).unwrap();
+        machine
+    }
+
+    /// The diary of two such runs, which installed `one` and `two`.
+    fn diary_of_one_second(folders: [Option<&str>; 2]) -> String {
+        let machine = runs_of_one_second(["one:amd64 (1.0)", "two:amd64 (1.0)"], folders);
         let ran = machine.ran(None, None, false, b"");
         assert_eq!((ran.code, ran.err.as_str()), (0, ""));
         ran.out
+    }
+
+    /// Each run brought the same package along, for an architecture of its own.
+    #[test]
+    fn keeps_runs_from_two_folders_apart_for_one_package() {
+        const WEB: Option<&str> = Some("/home/sam/web");
+        const API: Option<&str> = Some("/home/sam/api");
+        let shown = clock(DAY + 600);
+        let installs = [
+            "libexample:amd64 (2.0, automatic)",
+            "libexample:i386 (2.0, automatic)",
+        ];
+        for folders in [[WEB, API], [WEB, None], [None, API]] {
+            let ran = runs_of_one_second(installs, folders).asked("libexample");
+            assert_eq!(
+                ran.out,
+                format!(
+                    "libexample: installed {shown}\n\
+                     \x20 came along with: apt install ./p.deb\n\
+                     \x20 folder:  {}\n\
+                     \x20 source:  apt log\n\
+                     \x20 1 earlier install\n\
+                     \x20 It is not installed now.\n",
+                    folders[1].unwrap_or("unknown")
+                )
+            );
+        }
     }
 
     /// One block over both would show a package under a folder that it was not

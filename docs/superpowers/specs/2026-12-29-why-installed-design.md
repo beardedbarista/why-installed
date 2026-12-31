@@ -374,7 +374,8 @@ colon, and `NAME:A:B`, are wrong usage.
   architecture with no rows is "no record". `NAME:all` uses every row, since apt
   logs such packages under the computer's own architecture.
 - One run that installed a package for two architectures is one install. It came
-  along only if it did so for both.
+  along only if it did so for both. Rows with different folders, an unknown one
+  included, are of different runs, here and in the diary.
 - The latest install is shown. An install without a time is ordered by apt's text
   read as UTC, and one with neither comes last.
 
