@@ -353,6 +353,23 @@ impl Store {
             .map_err(|cause| self.failed(cause))
     }
 
+    /// Writes the note on a package that has none. Says whether it did.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn add_note(&mut self, package: &str, text: &str) -> Result<bool, Error> {
+        // One statement, so no other note can come between a look and a write.
+        self.connection
+            .execute(
+                "INSERT INTO notes (package, text, written) VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT (package) DO NOTHING",
+                [package, text],
+            )
+            .map(|added| added > 0)
+            .map_err(|cause| self.failed(cause))
+    }
+
     /// Writes the note on a package, replacing any other.
     ///
     /// # Errors

@@ -350,7 +350,17 @@ fn one(
         && text.is_none()
         && let Some(new) = ask(input, out)?
     {
-        store.set_note(name, &new)?;
+        // The question may have waited for hours.
+        if !store.add_note(name, &new)? {
+            writeln!(
+                out,
+                "Another note was written in the meantime, so yours was not saved. \
+                 The one there now:"
+            )?;
+            if let Some(there) = store.note(name)? {
+                writeln!(out, "{}", note_line(&there))?;
+            }
+        }
         code = 0;
     }
     Ok(code)
@@ -1612,6 +1622,42 @@ End-Date: 2026-03-14  10:20:40
         .unwrap();
         assert!(String::from_utf8(out).unwrap().ends_with(PROMPT));
         code
+    }
+
+    #[test]
+    fn keeps_a_note_written_while_the_question_waited() {
+        // One with a record, and one without whose answer exits 1.
+        for package in ["terraform", "dpkg"] {
+            let machine = Machine::new(LOG);
+            let mut input = Slow {
+                meanwhile: Some(|| {
+                    let ran = machine.ran(Some(package), Some("from other"), false, b"");
+                    assert_eq!(ran.code, 0, "{}", ran.err);
+                }),
+                line: b"from the prompt\n",
+            };
+            let person = Person {
+                input: &mut input,
+                at_terminal: true,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &machine.paths,
+                Some(package),
+                None,
+                person,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code.unwrap(), 0);
+            let out = String::from_utf8(out).unwrap();
+            let said = format!(
+                "{PROMPT}Another note was written in the meantime, so yours was not \
+                 saved. The one there now:\n  note:    from other\n"
+            );
+            assert!(out.ends_with(&said), "{out}");
+            assert_eq!(machine.note(package).as_deref(), Some("from other"));
+        }
     }
 
     #[test]
