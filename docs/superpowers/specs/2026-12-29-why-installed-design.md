@@ -376,7 +376,7 @@ damaged log entries, which is given only when there is no row.
   than a tab, as from the arrow keys; and one that is not UTF-8.
 - Lines that already wait in the terminal are never a note. Right before the first
   question it takes them and shows them under `Typed before the question, so not
-  used:`. After each line that it reads, and a moment of at most 50 ms for a pasted
+  used:`. After each line that it reads, and a moment of about 50 ms for a pasted
   block to arrive, it does the same under `Only one line can be a note, so these were
   not used:`, so the shell does not run them. It shows 5 lines at most and counts the
   rest. One of more than 200 characters is cut there and ends in `...`. Empty lines
@@ -417,9 +417,14 @@ unknown | apt install jq | folder unknown
   short. That takes about 3,000 deletions in plain English, a few hundred in Chinese
   or Japanese, and a few dozen in a line of emoji, or one Ctrl-W on a very long word.
   `--note` has no such limit.
-- Half a line typed ahead without Enter comes first in the note. Lines that arrive
-  later than the short wait go to the shell.
-- A line typed ahead after more than 100 Ctrl-D in a row becomes the note.
+- Half a line typed ahead without Enter comes first in the note, or is shown as not
+  used if it arrived together with the command.
+- Lines pasted together with the command over a slow link, in a terminal that does not
+  mark pastes, can still be arriving when the question appears. One of them can then
+  become the note, and later ones go to the shell. So do lines that arrive later than
+  the short wait after an answer.
+- After more than 100 Ctrl-D typed ahead in a row, a line after them can become the
+  note or go to the shell.
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be

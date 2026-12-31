@@ -19,8 +19,9 @@ const MOST: usize = 1 << 20;
 const LONGEST: Duration = Duration::from_millis(500);
 const MOST_ENDS: usize = 100;
 
-/// What waits in the terminal, after `pause`: whole lines, since it hands over
-/// no half of one. Nothing if the terminal cannot be opened.
+/// What waits in the terminal, after `pause`: whole lines, and half a line only
+/// if it arrived while the shell was still reading the command. Nothing if the
+/// terminal cannot be opened.
 #[must_use]
 pub fn waiting_lines(pause: Duration) -> Vec<u8> {
     thread::sleep(pause);
