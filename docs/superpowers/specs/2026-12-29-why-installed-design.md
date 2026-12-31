@@ -432,9 +432,6 @@ unknown | apt install jq | folder unknown
 - Each time, it reads all of both logs, so it gets slower as they grow. With one year
   of them, `import` takes about 0.2 seconds at 300 apt runs a month, and under a
   second at 1,500.
-- The diary shows runs of one command that started in the same second as one block,
-  under one folder, even if they were run from different folders. `why PACKAGE` shows
-  each package's own.
 - A terminal drops what goes past 4095 bytes of a typed line. If so much is then
   deleted before Enter that 1,000 characters or fewer are left, the note is saved
   short. That takes about 3,000 deletions in plain English, a few hundred in Chinese

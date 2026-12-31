@@ -1147,6 +1147,24 @@ folders_are() {
   rm -rf "$empty"
 }
 
+# diary_is WHAT NAME...: the plain list must show each t-NAME under its folder.
+diary_is() {
+  local what=$1 name shown wrong=()
+  shift
+  run_why
+  for name in "$@"; do
+    shown=$(awk -v package="t-$name" '
+      / \| folder / { folder = $0; sub(/.* \| folder /, "", folder); next }
+      { for (i = 1; i <= NF; i++) if ($i == package) print folder }' <<<"$out")
+    [[ $shown == "$runs/$name" ]] || wrong+=("t-$name is under ${shown:-nothing}")
+  done
+  if ((${#wrong[@]} == 0)); then
+    pass "$what, the plain list: $# installs, each under its own folder"
+  else
+    fail "$what, the plain list" 'each install under its folder' "$(printf '%s; ' "${wrong[@]}")"
+  fi
+}
+
 # Whether apt's last two entries started in one second.
 last_two_share_a_second() {
   (($(grep '^Start-Date:' "$history" | tail -n 2 | uniq | wc -l) == 1))
@@ -1183,6 +1201,7 @@ share_a_second() {
     if last_two_share_a_second; then
       pass "$what: two installs started in one second, at pair $attempt"
       folders_are "$what" "${names[@]}"
+      diary_is "$what" "${names[@]}"
       return
     fi
   done

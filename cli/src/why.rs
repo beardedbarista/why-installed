@@ -178,12 +178,14 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
             install.local_time.as_deref(),
             install.time,
             install.command.as_deref(),
+            // Runs of one command in one second can come from two folders.
+            install.folder.as_deref(),
         );
         let place = *runs.entry(run).or_insert(blocks.len());
         if place == blocks.len() {
             blocks.push(Block {
                 first: row,
-                folder: None,
+                folder: install.folder.as_deref(),
                 places: BTreeMap::new(),
                 packages: Vec::new(),
             });
@@ -191,7 +193,6 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
         let Some(block) = blocks.get_mut(place) else {
             continue;
         };
-        block.folder = block.folder.or(install.folder.as_deref());
         let place = *block.places.entry(name).or_insert(block.packages.len());
         match block.packages.get_mut(place) {
             Some((_, automatic)) => *automatic = both_automatic(*automatic, install.automatic),
@@ -1903,6 +1904,67 @@ End-Date: 2026-03-14  10:20:40
                 agrees_on_every_package(&machine, &mut dice, &rows, &BTreeMap::new(), &history);
             }
         }
+    }
+
+    /// The diary of two runs of one command in one second, which installed `one`
+    /// and `two`. Each has a hook line from its folder, if it is given one.
+    fn diary_of_one_second(folders: [Option<&str>; 2]) -> String {
+        let wall = DAY + 600;
+        let start = format!("{}:00", clock(wall)).replacen(' ', "  ", 1);
+        let (mut apt, mut hooks) = (String::new(), Vec::new());
+        for (package, folder) in ["one", "two"].into_iter().zip(folders) {
+            if let Some(folder) = folder {
+                let line = hook::HookLine {
+                    time: wall,
+                    offset: Some(0),
+                    uid: 1000,
+                    position: u64::try_from(apt.len()).ok(),
+                    folder: folder.as_bytes().to_vec(),
+                    command: b"apt install ./p.deb".to_vec(),
+                };
+                hooks.extend(line.encode());
+            }
+            apt.extend([format!(
+                "\nStart-Date: {start}\nCommandline: apt install ./p.deb\n\
+                 Requested-By: sam (1000)\nInstall: {package}:amd64 (1.0)\n\
+                 End-Date: {start}\n"
+            )]);
+        }
+        let machine = Machine::new(&apt);
+        std::fs::write(&machine.paths.hook_log, &hooks).unwrap();
+        let ran = machine.ran(None, None, false, b"");
+        assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+        ran.out
+    }
+
+    /// One block over both would show a package under a folder that it was not
+    /// installed from.
+    #[test]
+    fn diary_keeps_runs_from_two_folders_apart() {
+        let shown = clock(DAY + 600);
+        for (folders, second) in [
+            (
+                [Some("/home/sam/web"), Some("/home/sam/api")],
+                "/home/sam/api",
+            ),
+            ([Some("/home/sam/web"), None], "unknown"),
+        ] {
+            assert_eq!(
+                diary_of_one_second(folders),
+                format!(
+                    "{shown} | apt install ./p.deb | folder /home/sam/web\n  one\n\
+                     {shown} | apt install ./p.deb | folder {second}\n  two\n"
+                )
+            );
+        }
+        let other_way = diary_of_one_second([None, Some("/home/sam/api")]);
+        assert_eq!(
+            other_way,
+            format!(
+                "{shown} | apt install ./p.deb | folder unknown\n  one\n\
+                 {shown} | apt install ./p.deb | folder /home/sam/api\n  two\n"
+            )
+        );
     }
 
     /// A person who types `line` only after `meanwhile` has run, which stands

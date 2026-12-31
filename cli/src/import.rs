@@ -1636,6 +1636,35 @@ mod tests {
         }
     }
 
+    /// Apt goes on writing into the old log, so the next run is at position 0,
+    /// as is the first entry of the old one. It is unknown only if those two are
+    /// less than two days apart.
+    #[test]
+    fn finds_the_folder_after_a_log_was_changed_during_an_install() {
+        for (first_day, found_after) in [("2026-02-14", WEB), ("2026-03-14", None)] {
+            let (scratch, paths, mut store) = sources();
+            let at = |start: &str| store.read_as_utc(start).unwrap().unwrap();
+            let first = format!("{first_day} 09:00:00");
+            let older = logged_entry(&first.replace(' ', "  "), "apt install jq", &["first"]);
+            let during = logged_entry("2026-03-14  10:00:00", "apt install jq", &["during"]);
+            let after = logged_entry("2026-03-14  10:20:00", "apt install jq", &["after"]);
+            let place = u64::try_from(older.len()).unwrap();
+            let lines = [
+                line_at(at(&first), 0, "/home/sam/web"),
+                line_at(at("2026-03-14 10:00:00"), place, "/home/sam/web"),
+                line_at(at("2026-03-14 10:20:00"), 0, "/home/sam/web"),
+            ];
+            scratch.write("apt/history.log.1", older + &during);
+            scratch.write("apt/history.log", after);
+            let lines: Vec<u8> = lines.iter().flat_map(HookLine::encode).collect();
+            scratch.write("hook.log", lines);
+            refresh(&mut store, &paths).unwrap();
+            let folder = |package| store.history(package).unwrap().remove(0).folder;
+            assert_eq!(folder("during"), some("/home/sam/web"), "{first_day}");
+            assert_eq!(folder("after").as_deref(), found_after, "{first_day}");
+        }
+    }
+
     #[test]
     fn gives_a_stopped_runs_line_to_no_run_whose_own_lacks_a_fact() {
         for lacking in ["", "\t0\t"] {
