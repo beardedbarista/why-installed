@@ -783,6 +783,31 @@ note_of() {
   sqlite3 "$database" "SELECT text FROM notes WHERE package = '$1'"
 }
 
+# asked_again WHAT KEYS REASON: types KEYS at the prompt and then Enter alone.
+asked_again() {
+  at_terminal "$2\n\n" '/work/dist/why-installed why hello'
+  same "$1: exit code" 0 "$status"
+  if grep -qF -- "Not saved: $3" <<<"$out" && grep -qF -- "${prompt}" <<<"${out##*Not saved: }"; then
+    pass "$1: says why and asks again"
+  else
+    fail "$1: says why and asks again" "Not saved: $3, then the prompt" "$out"
+  fi
+  same "$1: no note" '' "$(note_of hello)"
+}
+
+# The database can be read but not written to.
+check_unsaved() {
+  local warning='why-installed: warning: new installs could not be saved, so this may be out of date: '
+  run_why hello
+  same "$1: exit code" 0 "$status"
+  same "$1: the answer" "$2" "$out"
+  if [[ $err == "$warning"* && $err != *$'\n'* ]]; then
+    pass "$1: warns once: $err"
+  else
+    fail "$1: warns once" "$warning..." "$err"
+  fi
+}
+
 # `why-installed why` after real installs.
 scenario_why() {
   prepare
@@ -868,11 +893,36 @@ $prompt" "$out"
   same 'output redirected: no prompt' "$answer" "$(cat /tmp/redirected)"
   same 'output redirected: no note' '' "$(note_of hello)"
 
+  asked_again 'a line the terminal cuts' "$(printf 'y%.0s' {1..5000})" \
+    'a line this long may be cut by the terminal. Use --note.'
+  asked_again 'arrow keys' 'nedeed\033[D\033[D' 'keys such as the arrows cannot be used here.'
+  asked_again 'text that is not UTF-8' 'caf\377' 'it is not readable text.'
+
   at_terminal 'to greet people\n' "$program_why why hello"
   same 'a typed note: exit code' 0 "$status"
   same 'a typed note is saved' 'to greet people' "$(note_of hello)"
   check_why 'the note is shown' 0 "$answer
   note:    to greet people" '' hello
+
+  chmod 400 "$database"
+  check_unsaved 'a read-only database' "$answer
+  note:    to greet people"
+  run_why hello --note another
+  same 'a note on a read-only database: exit code' 2 "$status"
+  same 'a note on a read-only database: no answer' '' "$out"
+  chmod 600 "$database"
+  same 'a note on a read-only database: the old one stays' 'to greet people' "$(note_of hello)"
+
+  # A full disk, with an install that is not saved yet.
+  XDG_DATA_HOME=/full check_why 'a database on the small disk' 0 "$answer" '' hello
+  quietly sudo apt-get install -y sl
+  dd if=/dev/zero of=/full/filler bs=1k 2>/dev/null || true
+  same 'the small disk is full (KiB free)' 0 "$(df -k --output=avail /full | tail -n 1 | tr -d ' ')"
+  XDG_DATA_HOME=/full check_unsaved 'a full disk' "$answer"
+  status=0
+  (cd /tmp && XDG_DATA_HOME=/full /work/dist/why-installed import >/dev/null 2>&1) || status=$?
+  same 'import on a full disk exits' 2 "$status"
+  rm /full/filler
 
   quietly sudo apt-get remove -y hello
   check_why 'a removed package' 0 "$answer

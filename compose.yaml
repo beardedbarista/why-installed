@@ -68,6 +68,9 @@ services:
     # host's crash handler out of it. At 0, a handler that is a pipe still runs.
     ulimits:
       core: 1
+    # A small disk of its own, which a scenario fills up.
+    tmpfs:
+      - /full:size=1m,mode=1777
     volumes:
       - ./dist:/work/dist:ro
       - ./scripts:/work/scripts:ro
