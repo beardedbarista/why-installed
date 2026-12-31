@@ -200,7 +200,10 @@ what apt wrote, which works after a move to another zone.
 
 An entry ends at a blank line, or at the next line that starts with `Start-Date:`, since
 one that was never finished has no blank line after it. One with neither a package list
-nor an `End-Date` counts as damaged. While logrotate compresses a log, both
+nor an `End-Date` counts as damaged. A damaged entry, of any kind, whose start can be
+read still stood in the log, so it keeps its place and start for the matching: it can take
+its hook line, and it counts as another entry in rules 1 and 2. It gets no folder and
+gives no row. While logrotate compresses a log, both
 `history.log.N` and `history.log.N.gz` exist. Only the first is read, and the second if
 the first has gone by then.
 
@@ -234,19 +237,26 @@ What can still be wrong. Each needs the same user and command, from another fold
 - The clock is set back together with a new log, at the same position.
 - Two programs write at one moment without apt's lock, which aptitude gives up.
 - Someone edits apt's log by hand so that another entry lands on the same byte.
+- An entry is cut inside its own `Start-Date:` line, by a crash or a full disk, and
+  then a new log is begun between a later run's hook and its entry.
+- Clocks go back while a question waits, and apt's reading is then earlier than the
+  hook's, after a stopped run. The folder is that run's.
 
-A wrong folder once saved is never replaced. The time, not the folder, can be up to an
-hour off if clocks go back while a question waits.
+A wrong folder once saved is never replaced. If clocks go back while a question waits
+and apt's reading is not earlier than the hook's, the folder is right, and the time can
+be up to an hour off.
 
 What is unknown instead:
 
 - an install during which a new log was begun, after its hook and before its entry;
 - one that waited over two days at a question;
 - one whose hook failed;
-- the first install in a new log, if a run was stopped just before it, or if the first
-  entries of two logs are less than two days apart, such as an install on 31 December
-  as the only one in its log and then one on 1 January. Logs normally change once a
-  month.
+- one during whose question clocks went back, so that apt's reading is earlier than the
+  hook's, unless a run was stopped before it;
+- any entries of two logs that are at one byte and less than two days apart, not only
+  the first ones, such as an install on 31 December as the only one in its log and then
+  one on 1 January. Logs normally change once a month;
+- the first install in a new log, if a run was stopped just before it.
 
 Other limits:
 
@@ -283,7 +293,7 @@ hook's command starts with it, not counting spaces or half a character at the en
   import whose logs are gone since.
 
 **Bad input.** A malformed entry is skipped and counted, and the count is shown at
-the end. A missing or unreadable source produces a warning, not a failure.
+the end. Only its place and start still count in the matching, as above. A missing or unreadable source produces a warning, not a failure.
 
 `why` and `export` first refresh from the apt and hook logs. Bash history is read
 only when the owner runs `import` **(call)**.
