@@ -330,6 +330,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 ```
 
 - [x] **Added while building, on the owner's request: time zones.** The hook line becomes version 2 and holds the offset from UTC, `HookLine` gains `offset: Option<i32>`, and `Install` gains `local_time` and `utc_offset`. Matching compares clock readings, so `match_folders` takes them for each entry and returns the folder, the time and the offset. A line in doubt gives nothing, and `apt_log::parse` also returns entries that installed nothing, because they use up their lines. Spec sections 6 to 8 have the rules. New scenarios in `make test-install`: `import`, `zone`, `no-date` and `hanging-date`.
+
+  Since replaced: installs are now matched to hook lines by their place in apt's log, not by the clock. Version 2 lines, used lines and the matching tests below are gone. See spec section 7.
 - [x] **Step 1: Write failing matching tests:**
   - `matches_the_latest_earlier_line`: of hook lines at 100 and 200, an entry at 205 takes the one at 200.
   - `uses_each_line_once`: two identical entries at 205 and 206 with one hook line give one folder and one `None`.

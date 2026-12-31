@@ -1,8 +1,8 @@
 //! The program apt runs before it installs. It must always exit 0.
 //!
 //! It appends one line to the log, or nothing if a fact in it is missing. Only
-//! the offset from UTC and the size of apt's log may be left empty. It reports no failure: nothing it
-//! could do about one is worth disturbing apt.
+//! the offset from UTC and the size of apt's log may be left empty. It reports no
+//! failure: nothing it could do about one is worth disturbing apt.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};

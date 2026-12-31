@@ -347,7 +347,7 @@ End-Date: 2026-03-14  10:20:43
         }
     }
 
-    /// Each had its own line in the hook's log, which it uses up.
+    /// Each had its own line in the hook's log, and takes part in matching.
     #[test]
     fn keeps_entries_that_install_nothing() {
         for did in [

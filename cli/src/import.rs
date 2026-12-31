@@ -766,8 +766,6 @@ mod tests {
     /// In one second, the entry could be either of two that were written there.
     #[test]
     fn doubts_a_line_of_the_entrys_second_with_another_entry_at_its_place() {
-        let mut other = placed(0, 1, PLACE);
-        other.entry = entry(Some(1001), None);
         let found = |line: i64, other_at: i64| {
             let mut other = placed(other_at, 1, PLACE);
             other.entry = entry(Some(1001), None);
@@ -1243,7 +1241,7 @@ mod tests {
             command: b"apt remove jq".to_vec(),
             ..unzoned(1_773_485_400, "/home/sam/a")
         };
-        // Version 1, moved two hours west.
+        // Lines without an offset, and a computer since moved two hours west.
         let hooks = [
             unzoned(1_773_482_400, "/home/sam/a"),
             removal,

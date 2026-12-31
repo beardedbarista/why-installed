@@ -257,6 +257,8 @@ What is unknown instead:
   the same byte less than two days before or after it. This can happen to an install on
   31 December that is the only one in its log, followed by one on 1 January. Logs
   normally change once a month;
+- the last install of a log, if its hook ran in the second that its entry begins and the
+  first entry of a newer log starts in that second;
 - the first install in a new log, if a run was stopped just before it.
 
 Other limits:

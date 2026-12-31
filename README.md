@@ -52,10 +52,10 @@ No note yet. Why did you install it? >
 Apt runs a small program, the hook, before each install, upgrade or removal. The
 hook finds the apt command that started it, and adds one line to a log: the time,
 the time zone, the user, how long apt's own log is, the folder and the command. That
-length is where apt will write its entry, so the two can be matched without guessing by
-the clock. `why-installed import`, which
-runs as you and not as root, combines that with apt's own logs and your bash
-history in a small database in your home folder.
+length is where apt will write its entry, so the two can be matched without
+guessing by the clock. `why-installed import`, which runs as you and not as root,
+combines that with apt's own logs and your bash history in a small database in
+your home folder.
 
 Two rules matter more than the rest:
 
