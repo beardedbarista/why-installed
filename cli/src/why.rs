@@ -49,6 +49,16 @@ fn both_automatic(one: Option<bool>, other: Option<bool>) -> Option<bool> {
     }
 }
 
+/// Whether two records of one run say that apt logged an error. If either does,
+/// it did, and otherwise one that does not know leaves it unknown.
+fn either_failed(one: Option<bool>, other: Option<bool>) -> Option<bool> {
+    match (one, other) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        (None, _) | (_, None) => None,
+    }
+}
+
 /// The rows of one package that count, in the order given. Its row from bash
 /// history does not if apt's logs have one. With an architecture other than
 /// `all`, only its rows and those of an unknown one do. One run that installed
@@ -76,6 +86,7 @@ pub fn counted(rows: Vec<Dated>, arch: Option<&str>) -> Vec<Dated> {
             Some(Dated { install, .. }) => {
                 install.automatic = both_automatic(install.automatic, row.install.automatic);
                 install.folder = install.folder.take().or(row.install.folder);
+                install.failed = either_failed(install.failed, row.install.failed);
             }
             None => kept.push(row),
         }
@@ -115,6 +126,11 @@ pub fn render(answer: &Answer) -> String {
             Source::ShellHistory => "bash history",
         };
         lines.push(format!("  source:  {source}"));
+        if install.failed == Some(true) {
+            lines.push(
+                "  apt logged an error, so it may not have been fully installed.".to_string(),
+            );
+        }
         lines.extend(answer.note.map(note_line));
         match answer.rows.len().saturating_sub(1) {
             0 => {}
@@ -149,6 +165,8 @@ pub fn render(answer: &Answer) -> String {
 struct Block<'a> {
     first: &'a Dated,
     folder: Option<&'a str>,
+    /// Apt logged an error for it.
+    failed: bool,
     /// Where each name is in `packages`.
     places: BTreeMap<&'a str, usize>,
     /// Each name once, and whether it was automatic.
@@ -186,6 +204,7 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
             blocks.push(Block {
                 first: row,
                 folder: install.folder.as_deref(),
+                failed: false,
                 places: BTreeMap::new(),
                 packages: Vec::new(),
             });
@@ -193,6 +212,7 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
         let Some(block) = blocks.get_mut(place) else {
             continue;
         };
+        block.failed |= install.failed == Some(true);
         let place = *block.places.entry(name).or_insert(block.packages.len());
         match block.packages.get_mut(place) {
             Some((_, automatic)) => *automatic = both_automatic(*automatic, install.automatic),
@@ -203,10 +223,11 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
     let mut lines = Vec::new();
     for block in blocks {
         lines.push(format!(
-            "{} | {} | folder {}",
+            "{} | {} | folder {}{}",
             or_unknown(block.first.shown.as_deref()),
             or_unknown(block.first.install.command.as_deref()),
             or_unknown(block.folder),
+            if block.failed { " | error" } else { "" },
         ));
         let (came, asked): (Vec<_>, Vec<_>) = block
             .packages
@@ -543,6 +564,7 @@ mod tests {
                 folder: None,
                 uid: None,
                 automatic: Some(false),
+                failed: None,
                 source: Source::AptLog,
             },
             shown: Some(local.to_string()),
@@ -767,6 +789,87 @@ mod tests {
             shown,
             "2026-03-14 10:20 | apt install terraform | folder unknown\n  terraform\n"
         );
+    }
+
+    const ERROR_LINE: &str = "  apt logged an error, so it may not have been fully installed.\n";
+
+    #[test]
+    fn says_that_apt_logged_an_error() {
+        let mut failed = terraform();
+        failed.install.failed = Some(true);
+        let mut answered = answer("terraform", std::slice::from_ref(&failed));
+        answered.note = Some("for the lab");
+        let shown = render(&answered);
+        assert!(
+            shown.contains(&format!(
+                "  source:  apt log\n{ERROR_LINE}  note:    for the lab\n"
+            )),
+            "{shown}"
+        );
+        for unfailed in [None, Some(false)] {
+            let mut row = terraform();
+            row.install.failed = unfailed;
+            let shown = render(&answer("terraform", &[row]));
+            assert!(!shown.contains("error"), "{shown}");
+        }
+        // Only the run that is shown counts.
+        let shown = render(&answer("terraform", &[terraform(), failed]));
+        assert!(!shown.contains("error"), "{shown}");
+    }
+
+    #[test]
+    fn one_run_for_two_architectures_failed_if_either_row_says_so() {
+        let mut other = terraform();
+        other.install.arch = Some("i386".to_string());
+        other.install.failed = Some(true);
+        let kept = counted(vec![terraform(), other], None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].install.failed, Some(true));
+    }
+
+    #[test]
+    fn diary_marks_a_run_that_logged_an_error() {
+        let mut failed = terraform();
+        failed.install.failed = Some(true);
+        let rows = [
+            row("libexample", "2026-03-14 10:20", "apt install terraform"),
+            failed,
+        ];
+        assert_eq!(
+            render_diary(&rows, &BTreeMap::new()),
+            "2026-03-14 10:20 | apt install terraform | folder unknown | error\n\
+             \x20 libexample terraform\n"
+        );
+    }
+
+    #[test]
+    fn reads_an_error_from_the_log() {
+        let log = LOG.replace(
+            "End-Date",
+            "Error: Sub-process returned an error code (1)\nEnd-Date",
+        );
+        let machine = Machine::new(&log);
+        let ran = machine.asked("terraform");
+        assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+        assert!(ran.out.contains(ERROR_LINE), "{}", ran.out);
+        let diary = machine.ran(None, None, false, b"");
+        assert!(
+            diary.out.contains("folder unknown | error\n"),
+            "{}",
+            diary.out
+        );
+    }
+
+    /// What apt is doing now is not yet known to have succeeded.
+    #[test]
+    fn hears_of_an_error_that_came_after_the_first_reading() {
+        let (running, _) = LOG.split_once("End-Date").unwrap();
+        let machine = Machine::new(running);
+        assert!(!machine.asked("terraform").out.contains(ERROR_LINE));
+        let ended = format!("{running}Error: it broke\nEnd-Date: 2026-03-14  10:20:40\n");
+        std::fs::write(machine.scratch.path().join("apt/history.log"), ended).unwrap();
+        let ran = machine.asked("terraform");
+        assert!(ran.out.contains(ERROR_LINE), "{}", ran.out);
     }
 
     #[test]
@@ -1565,6 +1668,7 @@ End-Date: 2026-03-14  10:20:40
             let time = (dice.below(5) != 0).then_some(wall.saturating_sub(off));
             let folder = dice.maybe(3, FOLDERS).map(str::to_string);
             let uid = dice.maybe(4, &[0, 1000, 1001]);
+            let failed = dice.maybe(3, &[true, false, false]);
             let mut taken = Vec::new();
             for _ in 0..=dice.below(4) {
                 let package = dice.pick(NAMES);
@@ -1584,6 +1688,7 @@ End-Date: 2026-03-14  10:20:40
                     folder: folder.clone(),
                     uid,
                     automatic: dice.maybe(8, &[true, false]),
+                    failed,
                     source: Source::AptLog,
                 });
             }
@@ -1604,6 +1709,7 @@ End-Date: 2026-03-14  10:20:40
                 folder: None,
                 uid: None,
                 automatic: None,
+                failed: None,
                 source: Source::ShellHistory,
             };
             // Anywhere among the others.
@@ -1714,6 +1820,11 @@ End-Date: 2026-03-14  10:20:40
             }
             .to_string(),
         );
+        if in_it.iter().any(|row| row.failed == Some(true)) {
+            out.push(
+                "  apt logged an error, so it may not have been fully installed.\n".to_string(),
+            );
+        }
         out.extend(note);
         match runs.len().saturating_sub(1) {
             0 => {}
@@ -1751,8 +1862,13 @@ End-Date: 2026-03-14  10:20:40
                 .map(|&(_, row)| row)
                 .filter(|row| run_of(row) == run)
                 .collect();
+            let error = if in_it.iter().any(|row| row.failed == Some(true)) {
+                " | error"
+            } else {
+                ""
+            };
             out.push(format!(
-                "{} | {} | folder {}\n",
+                "{} | {} | folder {}{error}\n",
                 time_shown(in_it[0]),
                 known(in_it[0].command.as_deref()),
                 known(in_it[0].folder.as_deref()),
@@ -1924,6 +2040,7 @@ End-Date: 2026-03-14  10:20:40
                         folder: folder.map(str::to_string),
                         uid: Some(uid),
                         automatic: Some(automatic),
+                        failed: Some(false),
                         source: Source::AptLog,
                     });
                 }

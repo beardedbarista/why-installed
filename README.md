@@ -124,7 +124,8 @@ $ dist/why-installed why
 ```
 
 `why` reads apt's logs and the hook's log each time, so new installs are there
-without an `import`. Only `import` reads bash history.
+without an `import`. Only `import` reads bash history. If apt logged an error for an
+install, `why` says that it may not have been fully installed.
 
 ## Development
 

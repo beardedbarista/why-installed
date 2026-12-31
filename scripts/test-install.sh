@@ -945,6 +945,58 @@ check_unsaved() {
   fi
 }
 
+# as_version_1 DATABASE: leaves it as the version before made it.
+as_version_1() {
+  sqlite3 "$1" 'ALTER TABLE installs DROP COLUMN failed; PRAGMA user_version = 1'
+}
+
+# contents DATABASE: every row and note, without what version 2 added.
+contents() {
+  sqlite3 "$1" 'SELECT package, arch, version, time, local_time, command, folder, uid,
+    automatic, source, utc_offset FROM installs;
+    SELECT * FROM notes' | sort
+}
+
+# all_kept WHAT BEFORE DATABASE: every line of BEFORE is still in DATABASE.
+all_kept() {
+  same "$1: rows and notes lost" '' "$(comm -23 <(echo "$2") <(contents "$3"))"
+}
+
+# Kills `why` at different moments while it upgrades a database. Wherever that
+# hits, the database is of one version or the other, with all it held.
+check_killed_upgrades() {
+  local copy=/tmp/killed/why-installed/why.db delay before wrong=''
+  mkdir -p "${copy%/*}"
+  cp "$database" /tmp/version-1.db
+  as_version_1 /tmp/version-1.db
+  before=$(contents /tmp/version-1.db)
+  for delay in {1..40}; do
+    rm -f "$copy"*
+    cp /tmp/version-1.db "$copy"
+    (cd /tmp && XDG_DATA_HOME=/tmp/killed timeout --signal=KILL "$(printf '0.%03d' "$delay")" \
+      /work/dist/why-installed why hello </dev/null >/dev/null 2>&1) || true
+    [[ $(sqlite3 "$copy" 'PRAGMA integrity_check') == ok &&
+      $(sqlite3 "$copy" 'PRAGMA user_version') == [12] &&
+      -z $(comm -23 <(echo "$before") <(contents "$copy")) ]] || wrong+=" $delay"
+  done
+  same 'killed during an upgrade: the delays in ms that lost something' '' "$wrong"
+}
+
+# check_full_upgrade ANSWER: a database on the full disk cannot be upgraded.
+check_full_upgrade() {
+  local copy=/full/upgrade/why-installed/why.db before
+  mkdir -p "${copy%/*}"
+  cp "$database" "$copy"
+  as_version_1 "$copy"
+  before=$(contents "$copy")
+  dd if=/dev/zero of=/full/filler bs=1k 2>/dev/null || true
+  XDG_DATA_HOME=/full/upgrade check_unsaved 'an upgrade on a full disk' "$1
+  note:    to greet people"
+  same 'the full disk: the version stays' 1 "$(sqlite3 "$copy" 'PRAGMA user_version')"
+  all_kept 'the full disk' "$before" "$copy"
+  rm -r /full/filler /full/upgrade
+}
+
 # `why-installed why` after real installs.
 scenario_why() {
   prepare
@@ -952,7 +1004,7 @@ scenario_why() {
   as_sam_in_web sudo apt-get install -y hello
   as_sam_in_web sudo apt-get install -y jq
 
-  local hello jq came
+  local hello jq came kept
   hello=$(apt_time 'apt-get install -y hello')
   jq=$(apt_time 'apt-get install -y jq')
   local answer="hello: installed $hello
@@ -1054,6 +1106,21 @@ $prompt" "$out"
   same 'a note on a read-only database: no answer' '' "$out"
   chmod 600 "$database"
   same 'a note on a read-only database: the old one stays' 'to greet people' "$(note_of hello)"
+
+  check_killed_upgrades
+  check_full_upgrade "$answer"
+
+  # As the version before left it, and read-only, so that it stays that way.
+  as_version_1 "$database"
+  kept=$(contents "$database")
+  chmod 400 "$database"
+  check_unsaved 'a read-only database of version 1' "$answer
+  note:    to greet people"
+  chmod 600 "$database"
+  check_why 'the database is upgraded' 0 "$answer
+  note:    to greet people" '' hello
+  same 'the upgraded database: its version' 2 "$(sqlite3 "$database" 'PRAGMA user_version')"
+  all_kept 'the upgraded database' "$kept" "$database"
 
   # A full disk, with an install that is not saved yet.
   XDG_DATA_HOME=/full check_why 'a database on the small disk' 0 "$answer" '' hello

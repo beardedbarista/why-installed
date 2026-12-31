@@ -58,6 +58,9 @@ pub struct Entry {
     pub position: Option<u64>,
     /// Empty if it only upgraded, removed or reinstalled.
     pub installed: Vec<Installed>,
+    /// Whether apt logged an error. `None` while the entry has neither one nor
+    /// its end, as while apt is still at work.
+    pub failed: Option<bool>,
 }
 
 impl PartialEq for Entry {
@@ -69,11 +72,13 @@ impl PartialEq for Entry {
             uid,
             position: _,
             installed,
+            failed,
         } = self;
         *start_local == other.start_local
             && *command == other.command
             && *uid == other.uid
             && *installed == other.installed
+            && *failed == other.failed
     }
 }
 
@@ -158,6 +163,7 @@ fn standing(block: &Block) -> Option<Entry> {
         uid: None,
         position: place(block),
         installed: Vec::new(),
+        failed: None,
     })
 }
 
@@ -204,6 +210,12 @@ fn entry(block: &Block) -> Result<Entry, Damaged> {
         // line is its `Start-Date`.
         position: place(block),
         installed,
+        // Apt writes an error just before it writes the end.
+        failed: match (value("Error"), value("End-Date")) {
+            (Some(_), _) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        },
     })
 }
 
@@ -291,6 +303,7 @@ End-Date: 2026-03-14  10:20:43
                     installed("terraform", "1.16.1-1", false),
                     installed("libexample", "2.0+dfsg-1", true),
                 ],
+                failed: Some(false),
             }
         );
     }
@@ -367,6 +380,7 @@ End-Date: 2026-03-14  10:20:43
                     uid: Some(1000),
                     position: None,
                     installed: Vec::new(),
+                    failed: Some(false),
                 },
                 "{did}"
             );
@@ -569,6 +583,7 @@ End-Date: 2026-03-14  10:20:43
                     uid: None,
                     position: Some(0),
                     installed: Vec::new(),
+                    failed: None,
                 }],
                 "{rest:?}"
             );
@@ -600,9 +615,37 @@ End-Date: 2026-03-14  10:20:43
     }
 
     #[test]
+    fn entries_that_differ_in_an_error_are_not_equal() {
+        let failed = ENTRY.replace("End-Date", "Error: it broke\nEnd-Date");
+        assert_ne!(only_entry(failed.as_bytes()), only_entry(ENTRY.as_bytes()));
+    }
+
+    /// Apt's list of packages is not needed for an entry that ran to its end.
+    #[test]
+    fn keeps_an_ended_entry_with_an_error_and_no_packages() {
+        let text = "Start-Date: 2026-03-14  10:20:30\nError: it broke\n\
+                    End-Date: 2026-03-14  10:20:40\n";
+        let entry = only_entry(text.as_bytes());
+        assert_eq!((entry.installed.len(), entry.failed), (0, Some(true)));
+    }
+
+    #[test]
     fn keeps_an_entry_with_an_error() {
-        let text = format!("{ENTRY}Error: Sub-process returned an error code (1)\n");
-        assert_eq!(only_entry(text.as_bytes()).installed.len(), 2);
+        // Apt writes the error before the end.
+        let text = ENTRY.replace(
+            "End-Date",
+            "Error: Sub-process returned an error code (1)\nEnd-Date",
+        );
+        let entry = only_entry(text.as_bytes());
+        assert_eq!(entry.installed.len(), 2);
+        assert_eq!(entry.failed, Some(true));
+    }
+
+    /// Apt writes an error only when the run ends, so until then nobody knows.
+    #[test]
+    fn does_not_know_yet_whether_an_unfinished_entry_failed() {
+        let (running, _) = ENTRY.split_once("End-Date").unwrap();
+        assert_eq!(only_entry(running.as_bytes()).failed, None);
     }
 
     #[test]

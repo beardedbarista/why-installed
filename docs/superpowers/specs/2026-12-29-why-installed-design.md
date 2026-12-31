@@ -309,7 +309,8 @@ that is not set. The folder and file are private to the user. The
 tool refuses to run as root, so it cannot create a second database by accident **(call)**.
 
 - **installs:** package, architecture, version, time, the local time as apt wrote
-  it, offset from UTC, command, folder, user, automatic or chosen, and source.
+  it, offset from UTC, command, folder, user, automatic or chosen, whether apt
+  logged an error, and source.
 - **notes:** package, text, time written. One note per package.
 
 Saving an apt log entry again fills in its unknown facts and never changes a known
@@ -324,6 +325,13 @@ that the computer has at the first import, and the offset is empty. If clocks in
 zone skipped the time, it stays unknown until an import in another zone. An exact time
 replaces an assumed one, never the reverse. Apt's own text is stored too and tells
 entries apart, so that importing again in another time zone adds no duplicates.
+
+Whether apt logged an error is unknown for bash history, and while an entry has
+neither an error nor its end. This is version 2 of the database. Opening one of
+version 1 adds that column in one transaction and keeps every row and note. Old rows
+are unknown there until an import finds their entry again. If the upgrade fails, as
+on a full disk or with a read-only file, the database stays version 1: it answers,
+and saving installs in it is an error that says why.
 
 The database carries SQLite's `application_id` of this tool. One that belongs to
 another program is refused and its content left unchanged. If that program left
@@ -376,6 +384,8 @@ colon, and `NAME:A:B`, are wrong usage.
   a row from bash history is shown in the computer's zone. One that is not a date is
   `unknown`.
 - `source:` is `apt log` or `bash history`.
+- If apt logged an error for that run, the next line is `apt logged an error, so it
+  may not have been fully installed.` The install still counts.
 - A `note:` line follows if there is a note, then the number of earlier installs if
   there are any.
 - For an automatic package, `came along with:` takes the place of `command:`. If the
@@ -428,7 +438,8 @@ damaged log entries, which is given only when there is no row.
 
 With no package name, it prints the whole history, oldest first, with undated
 entries at the end. This is the "diary" from the original idea **(call)**. Each run
-of apt is one block. Packages that came along have a line of their own.
+of apt is one block. Packages that came along have a line of their own. The first
+line of a block ends in ` | error` if apt logged an error for it.
 
 ```
 2026-03-14 10:20 | apt install terraform | folder unknown
@@ -462,7 +473,7 @@ unknown | apt install jq | folder unknown
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be
-  installed. `why` says if the package is not installed now.
+  installed. `why` says so, and if the package is not installed now.
 
 ### export
 

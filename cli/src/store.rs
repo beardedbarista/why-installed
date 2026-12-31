@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, Transacti
 use crate::error::{Cause, Error};
 
 /// The version of the tables below, kept in `PRAGMA user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// Kept in `PRAGMA application_id`, so that another program's database is not
 /// taken for one of ours. It spells `why1`.
@@ -34,7 +34,8 @@ const SCHEMA: &str = "
         uid INTEGER,
         automatic INTEGER CHECK (automatic IN (0, 1)),
         source TEXT NOT NULL CHECK (source IN ('apt_log', 'shell_history')),
-        utc_offset INTEGER CHECK (utc_offset IS NULL OR time IS NOT NULL)
+        utc_offset INTEGER CHECK (utc_offset IS NULL OR time IS NOT NULL),
+        failed INTEGER CHECK (failed IN (0, 1))
     ) STRICT;
     CREATE UNIQUE INDEX installs_logged ON installs (
         source,
@@ -51,7 +52,14 @@ const SCHEMA: &str = "
         written INTEGER NOT NULL
     ) STRICT;
     PRAGMA application_id = 2003335473;
-    PRAGMA user_version = 1;
+    PRAGMA user_version = 2;
+";
+
+/// Makes version 1, which did not keep whether apt logged an error, into the
+/// tables above. Its rows get `NULL` there.
+const UPGRADE: &str = "
+    ALTER TABLE installs ADD COLUMN failed INTEGER CHECK (failed IN (0, 1));
+    PRAGMA user_version = 2;
 ";
 
 /// Saves an install from apt's log. One that is already there has its unknown
@@ -61,8 +69,8 @@ const SCHEMA: &str = "
 const SAVE_LOGGED: &str = "
     INSERT INTO installs
         (package, arch, version, time, command, folder, uid, automatic, source, local_time,
-         utc_offset)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         utc_offset, failed)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
     ON CONFLICT (
         source,
         package,
@@ -80,7 +88,8 @@ const SAVE_LOGGED: &str = "
         utc_offset = coalesce(utc_offset, excluded.utc_offset),
         folder = coalesce(folder, excluded.folder),
         uid = coalesce(uid, excluded.uid),
-        automatic = coalesce(automatic, excluded.automatic)
+        automatic = coalesce(automatic, excluded.automatic),
+        failed = coalesce(failed, excluded.failed)
 ";
 
 /// Finds the row of an install from apt's log that [`SAVE_LOGGED`] would leave
@@ -101,6 +110,7 @@ const SAVED_ALREADY: &str = "
             OR folder IS NULL AND ?6 IS NOT NULL
             OR uid IS NULL AND ?7 IS NOT NULL
             OR automatic IS NULL AND ?8 IS NOT NULL
+            OR failed IS NULL AND ?12 IS NOT NULL
         )
 ";
 
@@ -116,8 +126,8 @@ const WAIT: Duration = Duration::from_secs(15);
 const SAVE_TYPED: &str = "
     INSERT INTO installs
         (package, arch, version, time, command, folder, uid, automatic, source, local_time,
-         utc_offset)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         utc_offset, failed)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
     ON CONFLICT (package) WHERE source = 'shell_history'
     DO UPDATE SET (arch, version, time, command, folder, uid, automatic) = (
         SELECT
@@ -184,6 +194,9 @@ pub struct Install {
     pub uid: Option<u32>,
     /// Installed because another package needed it.
     pub automatic: Option<bool>,
+    /// Apt logged an error for the run, so the package may not have been fully
+    /// installed. `None` for shell history.
+    pub failed: Option<bool>,
     pub source: Source,
 }
 
@@ -191,17 +204,26 @@ pub struct Install {
 pub struct Store {
     connection: Connection,
     path: PathBuf,
+    /// Why the database is still of version 1. It can be read, but no installs
+    /// can be saved in it.
+    not_upgraded: Option<String>,
 }
 
 impl Store {
     /// Opens the database, creating it and its folder if need be. What is
-    /// created here is for this user alone.
+    /// created here is for this user alone. One of version 1 is upgraded, or if
+    /// that fails, opened as it is, to be read.
     ///
     /// # Errors
     ///
     /// If the folder or database cannot be used, a newer version wrote it, it
     /// is another program's, or the path is a link to nothing.
     pub fn open(path: &Path) -> Result<Store, Error> {
+        Store::open_waiting(path, WAIT)
+    }
+
+    /// As [`Store::open`], waiting `wait` for another copy that is writing.
+    fn open_waiting(path: &Path, wait: Duration) -> Result<Store, Error> {
         if let Some(folder) = path.parent() {
             DirBuilder::new()
                 .recursive(true)
@@ -223,13 +245,14 @@ impl Store {
             path: path.to_path_buf(),
             cause: cause.into(),
         })?;
-        let connection = connect(path).map_err(|cause| Error::Database {
+        let (connection, not_upgraded) = connect(path, wait).map_err(|cause| Error::Database {
             path: path.to_path_buf(),
             cause,
         })?;
         Ok(Store {
             connection,
             path: path.to_path_buf(),
+            not_upgraded,
         })
     }
 
@@ -310,6 +333,9 @@ impl Store {
     ///
     /// If the database fails.
     pub fn save(&mut self, installs: &[Install]) -> Result<usize, Error> {
+        if let Some(why) = &self.not_upgraded {
+            return Err(self.failed(why.clone()));
+        }
         save(&mut self.connection, installs).map_err(|cause| self.failed(cause))
     }
 
@@ -454,10 +480,21 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 
 const NOT_OURS: &str = "it is not a why-installed database";
 
-/// Opens the database and makes sure it has the tables.
-fn connect(path: &Path) -> Result<Connection, Cause> {
+/// Makes a version 1 database one of the present version, all or nothing.
+fn upgrade(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction = write(connection)?;
+    // Another process may have upgraded it while this one waited.
+    if version(&transaction)? == 1 {
+        transaction.execute_batch(UPGRADE)?;
+    }
+    transaction.commit()
+}
+
+/// Opens the database and makes sure it has the tables. The second value says
+/// why it could not be upgraded, if it is still of version 1.
+fn connect(path: &Path, wait: Duration) -> Result<(Connection, Option<String>), Cause> {
     let mut connection = Connection::open(path)?;
-    connection.busy_timeout(WAIT)?;
+    connection.busy_timeout(wait)?;
     let mut found = version(&connection)?;
     if found == 0 {
         let transaction = write(&mut connection)?;
@@ -479,14 +516,25 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
     if application_id(&connection)? != APPLICATION_ID {
         return Err(NOT_OURS.into());
     }
-    if found != VERSION {
+    let mut not_upgraded = None;
+    if found == 1 {
+        let upgraded = upgrade(&mut connection);
+        found = version(&connection)?;
+        if found == 1 {
+            // A read-only database or a full disk still has its facts to give.
+            not_upgraded = upgraded.err().map(|error| {
+                format!("it could not be upgraded to database version {VERSION}: {error}")
+            });
+        }
+    }
+    if found != VERSION && not_upgraded.is_none() {
         return Err(format!(
             "it was written by a newer why-installed (database version {found}, \
              this one knows {VERSION}); update why-installed"
         )
         .into());
     }
-    Ok(connection)
+    Ok((connection, not_upgraded))
 }
 
 fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<usize> {
@@ -519,7 +567,7 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
 }
 
 /// The values of an install, in the order that the statements number them.
-fn values(install: &Install) -> [&dyn ToSql; 11] {
+fn values(install: &Install) -> [&dyn ToSql; 12] {
     [
         &install.package,
         &install.arch,
@@ -532,6 +580,7 @@ fn values(install: &Install) -> [&dyn ToSql; 11] {
         &install.source,
         &install.local_time,
         &install.utc_offset,
+        &install.failed,
     ]
 }
 
@@ -564,6 +613,11 @@ fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
         folder: row.get("folder")?,
         uid: row.get("uid")?,
         automatic: row.get("automatic")?,
+        // A database that could not be upgraded has no such column.
+        failed: match row.as_ref().column_index("failed") {
+            Ok(column) => row.get(column)?,
+            Err(_) => None,
+        },
         source: row.get("source")?,
     })
 }
@@ -631,6 +685,7 @@ mod tests {
             folder: None,
             uid: None,
             automatic: None,
+            failed: None,
             source,
         }
     }
@@ -832,7 +887,10 @@ mod tests {
     fn keeps_every_fact() {
         let scratch = Scratch::new();
         let mut store = scratch.store();
-        let install = with_details(logged(), "/home/sam/web", u32::MAX, true);
+        let install = Install {
+            failed: Some(true),
+            ..with_details(logged(), "/home/sam/web", u32::MAX, true)
+        };
         store.save(std::slice::from_ref(&install)).unwrap();
         assert_eq!(store.history("ripgrep").unwrap(), [install]);
     }
@@ -1215,13 +1273,14 @@ mod tests {
     /// Each fact alone is enough for the row to be written.
     #[test]
     fn writes_a_row_that_would_gain_any_one_fact() {
-        let gains: [(&str, Change); 6] = [
+        let gains: [(&str, Change); 7] = [
             ("version", |i| i.version = Some("2.0".to_string())),
             ("time", |i| i.time = Some(1_000)),
             ("offset", |i| i.utc_offset = Some(0)),
             ("folder", |i| i.folder = Some("/home/sam/web".to_string())),
             ("uid", |i| i.uid = Some(1000)),
             ("automatic", |i| i.automatic = Some(false)),
+            ("failed", |i| i.failed = Some(false)),
         ];
         for (name, gain) in gains {
             let scratch = Scratch::new();
@@ -1273,12 +1332,195 @@ mod tests {
         scratch.store();
         scratch
             .direct()
-            .execute_batch("PRAGMA user_version = 2")
+            .execute_batch("PRAGMA user_version = 3")
             .unwrap();
         let before = fs::read(scratch.database()).unwrap();
         let error = Store::open(&scratch.database()).err().unwrap().to_string();
         assert!(error.contains("why.db"), "{error}");
         assert!(error.contains("newer why-installed"), "{error}");
+        assert_eq!(fs::read(scratch.database()).unwrap(), before);
+    }
+
+    /// The tables as version 1 made them.
+    const VERSION_1: &str = "
+        CREATE TABLE installs (
+            id INTEGER PRIMARY KEY,
+            package TEXT NOT NULL,
+            arch TEXT,
+            version TEXT,
+            time INTEGER,
+            local_time TEXT,
+            command TEXT,
+            folder TEXT,
+            uid INTEGER,
+            automatic INTEGER CHECK (automatic IN (0, 1)),
+            source TEXT NOT NULL CHECK (source IN ('apt_log', 'shell_history')),
+            utc_offset INTEGER CHECK (utc_offset IS NULL OR time IS NOT NULL)
+        ) STRICT;
+        CREATE UNIQUE INDEX installs_logged ON installs (
+            source,
+            package,
+            arch IS NULL, ifnull(arch, ''),
+            local_time IS NULL, ifnull(local_time, ''),
+            command IS NULL, ifnull(command, '')
+        ) WHERE source = 'apt_log';
+        CREATE UNIQUE INDEX installs_typed ON installs (package)
+            WHERE source = 'shell_history';
+        CREATE TABLE notes (
+            package TEXT NOT NULL PRIMARY KEY,
+            text TEXT NOT NULL,
+            written INTEGER NOT NULL
+        ) STRICT;
+        PRAGMA application_id = 2003335473;
+        PRAGMA user_version = 1;
+    ";
+
+    /// A version 1 database that holds an install of each source and a note.
+    fn version_1(scratch: &Scratch) {
+        fs::create_dir(scratch.0.join("data")).unwrap();
+        let direct = scratch.direct();
+        direct.execute_batch(VERSION_1).unwrap();
+        direct
+            .execute_batch(
+                "INSERT INTO installs VALUES
+                     (1, 'ripgrep', 'amd64', '1.0-1', 1000, '1970-01-01 00:16:40',
+                      'apt install ripgrep', '/home/sam/web', 1000, 0, 'apt_log', 0),
+                     (2, 'jq', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                      'shell_history', NULL);
+                 INSERT INTO notes VALUES ('ripgrep', 'for the lab', 5);",
+            )
+            .unwrap();
+    }
+
+    /// The install of `ripgrep` in [`version_1`].
+    fn old_ripgrep() -> Install {
+        Install {
+            folder: Some("/home/sam/web".to_string()),
+            uid: Some(1000),
+            automatic: Some(false),
+            utc_offset: Some(0),
+            ..logged()
+        }
+    }
+
+    fn user_version(scratch: &Scratch) -> i64 {
+        scratch
+            .direct()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The name, type and place of each column.
+    fn columns(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT name || ' ' || type FROM pragma_table_info('installs')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn upgrades_a_version_1_database_and_keeps_what_it_holds() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        let store = scratch.store();
+        assert_eq!(user_version(&scratch), 2);
+        assert_eq!(
+            store.diary().unwrap(),
+            [old_ripgrep(), bare("jq", Source::ShellHistory)]
+        );
+        assert_eq!(
+            store.note("ripgrep").unwrap().as_deref(),
+            Some("for the lab")
+        );
+        let new = Scratch::new();
+        new.store();
+        assert_eq!(columns(&scratch.direct()), columns(&new.direct()));
+        assert_eq!(user_version(&new), 2);
+    }
+
+    #[test]
+    fn a_later_import_fills_in_whether_an_old_row_failed() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        let mut store = scratch.store();
+        let failed = || Install {
+            failed: Some(true),
+            ..old_ripgrep()
+        };
+        assert_eq!(store.save(&[failed()]).unwrap(), 0);
+        assert_eq!(store.history("ripgrep").unwrap(), [failed()]);
+        let succeeded = Install {
+            failed: Some(false),
+            ..old_ripgrep()
+        };
+        assert_eq!(store.save(&[succeeded]).unwrap(), 0);
+        assert_eq!(store.history("ripgrep").unwrap(), [failed()]);
+    }
+
+    /// Another program reads, so the upgrade cannot be committed.
+    #[test]
+    fn a_failed_upgrade_leaves_version_1_whole_and_readable() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        let other = scratch.direct();
+        let before = fs::read(scratch.database()).unwrap();
+        other
+            .execute_batch("BEGIN; SELECT count(*) FROM installs")
+            .unwrap();
+        let mut store =
+            Store::open_waiting(&scratch.database(), Duration::from_millis(100)).unwrap();
+        assert_eq!(fs::read(scratch.database()).unwrap(), before);
+        assert_eq!(store.history("ripgrep").unwrap(), [old_ripgrep()]);
+        other.execute_batch("COMMIT").unwrap();
+        // It stays as it was opened, and says why nothing can be saved.
+        let error = store.save(&[logged()]).unwrap_err().to_string();
+        assert!(error.contains("why.db"), "{error}");
+        assert!(
+            error.contains("could not be upgraded to database version 2: database is locked"),
+            "{error}"
+        );
+        assert_eq!(user_version(&scratch), 1);
+        scratch.store();
+        assert_eq!(user_version(&scratch), 2);
+    }
+
+    #[test]
+    fn upgrades_a_database_that_two_open_at_once() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        let path = scratch.database();
+        // While this lock is held, both see version 1 and then wait.
+        let other = scratch.direct();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ready = Barrier::new(3);
+        thread::scope(|scope| {
+            let open = || {
+                ready.wait();
+                Store::open(&path).unwrap().save(&[logged()]).unwrap()
+            };
+            let first = scope.spawn(open);
+            let second = scope.spawn(open);
+            ready.wait();
+            thread::sleep(Duration::from_millis(200));
+            other.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(first.join().unwrap() + second.join().unwrap(), 0);
+        });
+        assert_eq!(user_version(&scratch), 2);
+    }
+
+    #[test]
+    fn leaves_a_version_1_database_of_another_program_alone() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        scratch
+            .direct()
+            .execute_batch("PRAGMA application_id = 1234")
+            .unwrap();
+        let before = fs::read(scratch.database()).unwrap();
+        assert!(Store::open(&scratch.database()).is_err());
         assert_eq!(fs::read(scratch.database()).unwrap(), before);
     }
 

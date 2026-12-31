@@ -420,6 +420,7 @@ fn typed_installs(
                     folder: None,
                     uid: None,
                     automatic: None,
+                    failed: None,
                     source: Source::ShellHistory,
                 });
             }
@@ -444,6 +445,7 @@ fn logged(entry: &Entry, matched: &Matched) -> Vec<Install> {
             folder: matched.folder.clone(),
             uid: entry.uid,
             automatic: Some(installed.automatic),
+            failed: entry.failed,
             source: Source::AptLog,
         })
         .collect()
@@ -598,6 +600,7 @@ mod tests {
             uid,
             position: Some(PLACE),
             installed: Vec::new(),
+            failed: None,
         }
     }
 
@@ -1884,6 +1887,7 @@ mod tests {
                 folder: some("/home/sam/web"),
                 uid: Some(1000),
                 automatic: Some(false),
+                failed: Some(false),
                 source: Source::AptLog,
             }]
         );
@@ -2073,6 +2077,7 @@ mod tests {
                 folder: None,
                 uid: None,
                 automatic: None,
+                failed: None,
                 source: Source::ShellHistory,
             }]
         );
