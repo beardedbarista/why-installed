@@ -19,6 +19,8 @@ pub enum Error {
     Command { command: String, cause: Cause },
     /// `why-installed` itself was called the wrong way.
     Usage { command: String, cause: Cause },
+    /// A note that was typed or given could not be saved.
+    NoteNotSaved { cause: Cause },
 }
 
 impl fmt::Display for Error {
@@ -43,6 +45,9 @@ impl fmt::Display for Error {
             Error::Usage { command, cause } => {
                 write!(f, "cannot run `{}`: {cause}", clean(command))
             }
+            Error::NoteNotSaved { cause } => {
+                write!(f, "the note was not saved: {}", clean(&cause.to_string()))
+            }
         }
     }
 }
@@ -53,7 +58,8 @@ impl std::error::Error for Error {
             Error::Database { cause, .. }
             | Error::File { cause, .. }
             | Error::Command { cause, .. }
-            | Error::Usage { cause, .. } => Some(cause.as_ref()),
+            | Error::Usage { cause, .. }
+            | Error::NoteNotSaved { cause } => Some(cause.as_ref()),
         }
     }
 }

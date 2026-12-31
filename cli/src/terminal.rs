@@ -39,13 +39,18 @@ pub fn waiting_lines(pause: Duration) -> Vec<u8> {
 
 /// All that can be read until a read would wait or fails, or the input ends.
 fn drain(source: &mut dyn Read) -> Vec<u8> {
+    drain_within(source, LONGEST)
+}
+
+/// As [`drain`], for `longest` at most.
+fn drain_within(source: &mut dyn Read, longest: Duration) -> Vec<u8> {
     let start = Instant::now();
     let mut waiting = Vec::new();
     let mut buffer = [0; 4_096];
     // A terminal reads as ended for each Ctrl-D that waits, and may have lines
     // after it. Only many ends in a row are the end.
     let mut ends = 0;
-    while waiting.len() < MOST && start.elapsed() < LONGEST {
+    while waiting.len() < MOST && start.elapsed() < longest {
         match source.read(&mut buffer) {
             Ok(0) if ends == MOST_ENDS => break,
             Ok(0) => ends = ends.saturating_add(1),
@@ -63,8 +68,9 @@ fn drain(source: &mut dyn Read) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, ErrorKind, Read};
+    use std::time::Duration;
 
-    use super::drain;
+    use super::{drain, drain_within};
 
     /// Gives one result for each read, and then would block.
     struct Steps(Vec<io::Result<&'static [u8]>>);
@@ -125,10 +131,13 @@ mod tests {
 
     #[test]
     fn stops_on_input_that_never_does() {
-        let full = drain(&mut Endless(|| Ok(4_096)));
+        // Time enough for all of it, however slow the machine.
+        let ample = Duration::from_secs(3_600);
+        let full = drain_within(&mut Endless(|| Ok(4_096)), ample);
         assert_eq!(full.len(), 1 << 20);
         // Nothing arrives, and it never says to wait: time runs out.
-        let none = drain(&mut Endless(|| Err(ErrorKind::Interrupted.into())));
+        let short = Duration::from_millis(10);
+        let none = drain_within(&mut Endless(|| Err(ErrorKind::Interrupted.into())), short);
         assert_eq!(none, b"");
     }
 }

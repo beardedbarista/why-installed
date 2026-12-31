@@ -335,6 +335,10 @@ are unknown there until an import finds their entry again. If the upgrade fails,
 on a full disk or with a read-only file, the database stays version 1: it answers,
 and saving installs in it is an error that says why.
 
+Apt logs one error for a whole run, not which package it was. A package that stays
+broken makes every later run log one, until it is repaired, so their installs are
+marked too, and keep the mark afterwards.
+
 The database carries SQLite's `application_id` of this tool. One that belongs to
 another program is refused and its content left unchanged. If that program left
 unmerged changes beside it, SQLite may merge them into the file.
@@ -390,8 +394,9 @@ colon, and `NAME:A:B`, are wrong usage.
   a row from bash history is shown in the computer's zone. One that is not a date is
   `unknown`.
 - `source:` is `apt log` or `bash history`.
-- If apt logged an error for that run, the next line is `apt logged an error, so it
-  may not have been fully installed.` The install still counts.
+- If apt logged an error for that run, the next line is `apt logged an error in that
+  run, so it or another package may not have been fully installed.` The install still
+  counts.
 - A `note:` line follows if there is a note, then the number of earlier installs if
   there are any.
 - For an automatic package, `came along with:` takes the place of `command:`. If the
@@ -441,7 +446,7 @@ damaged log entries, which is given only when there is no row.
 - `--note TEXT` adds or replaces a note without asking. For a name that is not
   installed and has neither a row nor a note, it says that it saved nothing, since the
   name is most likely misspelled. A text of only spaces is refused. A note that
-  cannot be saved is an error.
+  cannot be saved is an error that says the note was not saved.
 
 **The diary**
 
@@ -483,6 +488,10 @@ unknown | apt install jq | folder unknown
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be
   installed. `why` says so, and if the package is not installed now.
+- A database of version 1 that cannot be written stays so, and every `why` warns
+  that it could not be upgraded.
+- If an upgrade is killed and the database is then made read-only, it may not be
+  readable until it can be written again. Nothing is lost.
 
 ### export
 

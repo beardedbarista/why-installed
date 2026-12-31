@@ -130,7 +130,9 @@ pub fn render(answer: &Answer) -> String {
         lines.push(format!("  source:  {source}"));
         if install.failed == Some(true) {
             lines.push(
-                "  apt logged an error, so it may not have been fully installed.".to_string(),
+                "  apt logged an error in that run, so it or another package may not have been \
+                 fully installed."
+                    .to_string(),
             );
         }
         lines.extend(answer.note.map(note_line));
@@ -332,7 +334,11 @@ fn one(
     let known = installed || !rows.is_empty() || text.is_some();
     if let Some(new) = note.filter(|_| known) {
         let new = new.trim();
-        store.set_note(name, new)?;
+        store
+            .set_note(name, new)
+            .map_err(|error| Error::NoteNotSaved {
+                cause: error.into(),
+            })?;
         text = Some(new.to_string());
     }
     let automatic = rows
@@ -385,10 +391,11 @@ fn save_typed(
     note: &str,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let added = store.add_note(name, note).map_err(|error| Error::Usage {
-        command: "why-installed why".to_string(),
-        cause: format!("the note was not saved: {error}").into(),
-    })?;
+    let added = store
+        .add_note(name, note)
+        .map_err(|error| Error::NoteNotSaved {
+            cause: error.into(),
+        })?;
     if added {
         return Ok(());
     }
@@ -486,9 +493,8 @@ fn ask(
         let mut line = Vec::new();
         input
             .read_until(b'\n', &mut line)
-            .map_err(|cause| Error::Usage {
-                command: "why-installed why".to_string(),
-                cause: format!("the note was not saved, as it could not be read: {cause}").into(),
+            .map_err(|cause| Error::NoteNotSaved {
+                cause: format!("it could not be read: {cause}").into(),
             })?;
         if line.pop_if(|&mut byte| byte == b'\n').is_none() {
             // So that the shell's prompt starts on a line of its own.
@@ -803,7 +809,8 @@ mod tests {
         );
     }
 
-    const ERROR_LINE: &str = "  apt logged an error, so it may not have been fully installed.\n";
+    const ERROR_LINE: &str = "  apt logged an error in that run, so it or another package may not \
+                              have been fully installed.\n";
 
     #[test]
     fn says_that_apt_logged_an_error() {
@@ -1180,7 +1187,18 @@ End-Date: 2026-03-14  10:20:40
         refuse_writes(&machine, "notes");
         let ran = machine.ran(Some("terraform"), Some("for the lab"), false, b"");
         assert_eq!((ran.code, ran.out.as_str()), (2, ""));
-        assert!(ran.err.contains("disk is full"), "{}", ran.err);
+        assert_note_not_saved(&machine, &ran.err);
+    }
+
+    /// Says that the note was not saved, where and why, and not that `why`
+    /// did not run.
+    fn assert_note_not_saved(machine: &Machine, err: &str) {
+        let start = format!(
+            "the note was not saved: cannot use the database {}: ",
+            machine.paths.database.display()
+        );
+        assert!(err.starts_with(&start), "{err}");
+        assert!(err.ends_with("disk is full"), "{err}");
     }
 
     #[test]
@@ -1190,8 +1208,39 @@ End-Date: 2026-03-14  10:20:40
         let ran = machine.ran(Some("terraform"), None, true, b"for the lab\n");
         assert_eq!(ran.code, 2);
         assert!(ran.out.ends_with(PROMPT), "{}", ran.out);
-        assert!(ran.err.contains("the note was not saved: "), "{}", ran.err);
-        assert!(ran.err.contains("disk is full"), "{}", ran.err);
+        assert_note_not_saved(&machine, &ran.err);
+    }
+
+    /// Input that fails.
+    struct Unreadable;
+
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("it broke"))
+        }
+    }
+
+    #[test]
+    fn says_that_a_note_that_cannot_be_read_was_not_saved() {
+        let machine = Machine::new(LOG);
+        let person = Person {
+            input: &mut std::io::BufReader::new(Unreadable),
+            at_terminal: true,
+            waiting: &mut |_| Vec::new(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let failure = run(
+            &machine.paths,
+            Some("terraform"),
+            None,
+            person,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "the note was not saved: it could not be read: it broke"
+        );
     }
 
     #[test]
@@ -1874,7 +1923,9 @@ End-Date: 2026-03-14  10:20:40
         );
         if in_it.iter().any(|row| row.failed == Some(true)) {
             out.push(
-                "  apt logged an error, so it may not have been fully installed.\n".to_string(),
+                "  apt logged an error in that run, so it or another package may not have been \
+                 fully installed.\n"
+                    .to_string(),
             );
         }
         out.extend(note);

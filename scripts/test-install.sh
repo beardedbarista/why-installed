@@ -1105,6 +1105,11 @@ $prompt" "$out"
   run_why hello --note another
   same 'a note on a read-only database: exit code' 2 "$status"
   same 'a note on a read-only database: no answer' '' "$out"
+  if [[ $err == *"why-installed: the note was not saved: cannot use the database $database: "* ]]; then
+    pass 'a note on a read-only database: says that it was not saved'
+  else
+    fail 'a note on a read-only database: says so' 'the note was not saved: ...' "$err"
+  fi
   chmod 600 "$database"
   same 'a note on a read-only database: the old one stays' 'to greet people' "$(note_of hello)"
 
@@ -1138,6 +1143,35 @@ $prompt" "$out"
   check_why 'a removed package' 0 "$answer
   note:    to greet people
   It is not installed now." '' hello
+
+
+  # An install that fails, so that apt logs an error: a package of ours whose
+  # last step does not work.
+  mkdir -p /tmp/broken/DEBIAN
+  printf '%s\n' 'Package: why-broken' 'Version: 1.0' 'Architecture: all' \
+    'Maintainer: Sam <sam@example.invalid>' 'Description: fails on purpose' \
+    >/tmp/broken/DEBIAN/control
+  printf '#!/bin/sh\nexit 1\n' >/tmp/broken/DEBIAN/postinst
+  chmod 755 /tmp/broken /tmp/broken/DEBIAN /tmp/broken/DEBIAN/postinst
+  quietly dpkg-deb --build /tmp/broken /tmp/why-broken.deb
+  status=0
+  as_sam_in_web sudo apt-get install -y /tmp/why-broken.deb >/dev/null || status=$?
+  same 'a failing install: apt exits' 100 "$status"
+  local broken
+  broken=$(apt_time 'apt-get install -y /tmp/why-broken.deb')
+  check_why 'an install that apt logged with an error' 0 "why-broken: installed $broken
+  command: apt-get install -y /tmp/why-broken.deb
+  folder:  /home/sam/web
+  source:  apt log
+  apt logged an error in that run, so it or another package may not have been fully installed.
+  It is not installed now." '' why-broken
+  run_why
+  if grep -qxF "$broken | apt-get install -y /tmp/why-broken.deb | folder /home/sam/web | error" \
+    <<<"$out"; then
+    pass 'the diary marks the error'
+  else
+    fail 'the diary marks the error' 'a line ending in | error' "$out"
+  fi
 }
 
 # ---- which folder `why` shows ----
