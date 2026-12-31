@@ -279,7 +279,7 @@ pub fn refresh_to_answer(store: &mut Store, paths: &Paths) -> Result<Report, Err
     match store.save(&installs) {
         Ok(added) => report.added = added,
         Err(error) => report.warnings.push(format!(
-            "new installs could not be saved, so this may be out of date: {error}"
+            "what the logs say could not be saved, so this may be out of date: {error}"
         )),
     }
     Ok(report)

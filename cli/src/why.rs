@@ -868,7 +868,7 @@ End-Date: 2026-03-14  10:20:40
             assert_eq!(ran.err.lines().count(), 1, "{}", ran.err);
             assert!(
                 ran.err.starts_with(
-                    "why-installed: warning: new installs could not be saved, so this \
+                    "why-installed: warning: what the logs say could not be saved, so this \
                      may be out of date: "
                 ),
                 "{}",

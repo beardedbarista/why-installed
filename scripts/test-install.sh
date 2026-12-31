@@ -797,7 +797,7 @@ asked_again() {
 
 # The database can be read but not written to.
 check_unsaved() {
-  local warning='why-installed: warning: new installs could not be saved, so this may be out of date: '
+  local warning='why-installed: warning: what the logs say could not be saved, so this may be out of date: '
   run_why hello
   same "$1: exit code" 0 "$status"
   same "$1: the answer" "$2" "$out"

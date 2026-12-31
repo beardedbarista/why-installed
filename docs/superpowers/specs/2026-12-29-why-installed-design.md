@@ -401,7 +401,8 @@ unknown | apt install jq | folder unknown
 - Many copies at once, 40 or more, can get "database is locked". Nothing is lost.
 - It slows down with a very large number of installs: about half a second at 300 apt
   runs a month, and 10 seconds at 1,500.
-- Pasting several lines at the prompt saves the first. The shell gets the rest.
+- Pasting several lines at the prompt saves the first one that can be saved. The shell
+  gets the rest.
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be
