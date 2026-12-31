@@ -253,9 +253,10 @@ What is unknown instead:
 - one whose hook failed;
 - one during whose question clocks went back, so that apt's reading is earlier than the
   hook's, unless a run was stopped before it;
-- any entries of two logs that are at one byte and less than two days apart, not only
-  the first ones, such as an install on 31 December as the only one in its log and then
-  one on 1 January. Logs normally change once a month;
+- one whose hook ran in the second that its entry begins, if another log has an entry at
+  the same byte less than two days before or after it. This can happen to an install on
+  31 December that is the only one in its log, followed by one on 1 January. Logs
+  normally change once a month;
 - the first install in a new log, if a run was stopped just before it.
 
 Other limits:
@@ -293,7 +294,8 @@ hook's command starts with it, not counting spaces or half a character at the en
   import whose logs are gone since.
 
 **Bad input.** A malformed entry is skipped and counted, and the count is shown at
-the end. Only its place and start still count in the matching, as above. A missing or unreadable source produces a warning, not a failure.
+the end. Only its place and start still count in the matching, as above. A missing or
+unreadable source produces a warning, not a failure.
 
 `why` and `export` first refresh from the apt and hook logs. Bash history is read
 only when the owner runs `import` **(call)**.
