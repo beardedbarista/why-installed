@@ -319,7 +319,11 @@ No note yet. Why did you install it? >
 ```
 
 It first saves what apt's logs and the hook's log say, as `import` does. It never
-reads bash history. Warnings go to standard error, and the answer follows.
+reads bash history. Warnings go to standard error, and the answer follows. If what
+is new cannot be saved, as on a full disk or with a read-only database, that is a
+warning too, and the answer comes from what is stored. A database that cannot be
+opened or read, or is another program's, is an error. `NAME:` with nothing after the
+colon, and `NAME:A:B`, are wrong usage.
 
 **Which rows count**
 
@@ -344,8 +348,10 @@ reads bash history. Warnings go to standard error, and the answer follows.
   package is installed, the output of `apt why` follows, indented, if that command
   succeeds. Ubuntu 24.04's apt does not have it.
 - A package that is not installed now gets the line `It is not installed now.`
-- Control characters in anything shown are written out, so that a log cannot send
-  codes to the terminal or fake a line.
+- Control characters in anything shown are written out, and so are the characters
+  that reorder or break a line on screen, so that a log cannot send codes to the
+  terminal or fake a line. Error messages do the same with the user's arguments and
+  the command that failed.
 
 **Without a row**
 
@@ -365,9 +371,16 @@ damaged log entries, which is given only when there is no row.
 - It asks for one only when there is none, the package has a row or is installed,
   and standard input and output are both a terminal. Pressing Enter, or ending the
   input with Ctrl-D, saves nothing.
+- A typed line that may not be what was meant is not saved. The prompt says why and
+  asks again: a line of 4095 bytes or more, which the terminal may have cut; one with
+  a control character other than a tab, as from the arrow keys; and one that is not
+  UTF-8.
+- A typed note never replaces one. If another was written while the prompt waited,
+  it says so, shows that one and exits 0.
 - `--note TEXT` adds or replaces a note without asking. For a name that is not
   installed and has neither a row nor a note, it says that it saved nothing, since the
-  name is most likely misspelled. A text of only spaces is refused.
+  name is most likely misspelled. A text of only spaces is refused. A note that
+  cannot be saved is an error.
 
 **The diary**
 
@@ -382,6 +395,17 @@ of apt is one block. Packages that came along have a line of their own.
 unknown | apt install jq | folder unknown
   jq
 ```
+
+**Known limits**
+
+- Many copies at once, 40 or more, can get "database is locked". Nothing is lost.
+- It slows down with a very large number of installs: about half a second at 300 apt
+  runs a month, and 10 seconds at 1,500.
+- Pasting several lines at the prompt saves the first. The shell gets the rest.
+- On a terminal that is not set to UTF-8 input, backspace can leave half a character.
+  The note is then not saved, and the prompt says so.
+- An install that apt logged with an error still counts, because part of it may be
+  installed. `why` says if the package is not installed now.
 
 ### export
 
