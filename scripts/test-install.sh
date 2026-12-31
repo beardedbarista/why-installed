@@ -894,7 +894,7 @@ $prompt" "$out"
   same 'output redirected: no note' '' "$(note_of hello)"
 
   asked_again 'a line the terminal cuts' "$(printf 'y%.0s' {1..5000})" \
-    'a line this long may be cut by the terminal. Use --note.'
+    'a typed note can have 1,000 characters at most. Use --note for a longer one.'
   asked_again 'arrow keys' 'nedeed\033[D\033[D' 'keys such as the arrows cannot be used here.'
   asked_again 'text that is not UTF-8' 'caf\377' 'it is not readable text.'
 

@@ -372,7 +372,7 @@ damaged log entries, which is given only when there is no row.
   and standard input and output are both a terminal. Pressing Enter, or ending the
   input with Ctrl-D, saves nothing.
 - A typed line that may not be what was meant is not saved. The prompt says why and
-  asks again: a line of 4095 bytes or more, which the terminal may have cut; one with
+  asks again: one of more than 1,000 characters; one with
   a control character other than a tab, as from the arrow keys; and one that is not
   UTF-8.
 - A typed note never replaces one. If another was written while the prompt waited,
@@ -401,6 +401,9 @@ unknown | apt install jq | folder unknown
 - Many copies at once, 40 or more, can get "database is locked". Nothing is lost.
 - It slows down with a very large number of installs: about half a second at 300 apt
   runs a month, and 10 seconds at 1,500.
+- A terminal drops what goes past 4095 bytes of a typed line. If about 3,000
+  characters or more are then deleted before Enter, or one very long word, the note
+  can be saved short. `--note` has no such limit.
 - Pasting several lines at the prompt saves the first one that can be saved. The shell
   gets the rest.
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.

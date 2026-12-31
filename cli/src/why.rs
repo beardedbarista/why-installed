@@ -353,15 +353,17 @@ fn one(
     Ok(code)
 }
 
-/// A terminal passes on no more of one line than this and drops the rest, so a
-/// line that is this long may have been cut.
-const CUT_LINE: usize = 4_095;
+/// The most characters that a typed note can have. A terminal drops what goes
+/// past 4095 bytes of a line without a word, and deleting some of it then hides
+/// that. At this limit, some 3,000 would have to be deleted for that.
+const LONGEST_TYPED: usize = 1_000;
 
 /// Why a typed line cannot be saved, or else the note in it, without the spaces
 /// around it.
 fn typed_note(line: &[u8]) -> Result<&str, &'static str> {
-    if line.len() >= CUT_LINE {
-        return Err("a line this long may be cut by the terminal. Use --note.");
+    // First, since a line may have been cut inside a character.
+    if String::from_utf8_lossy(line).chars().count() > LONGEST_TYPED {
+        return Err("a typed note can have 1,000 characters at most. Use --note for a longer one.");
     }
     let Ok(text) = str::from_utf8(line) else {
         return Err("it is not readable text.");
@@ -1027,11 +1029,11 @@ End-Date: 2026-03-14  10:20:40
 
     #[test]
     fn asks_again_for_a_note_it_cannot_save_as_typed() {
-        let long = vec![b'y'; 4_095];
+        let long = vec![b'y'; 1_001];
         let cases: &[(&[u8], &str)] = &[
             (
                 &long,
-                "a line this long may be cut by the terminal. Use --note.",
+                "a typed note can have 1,000 characters at most. Use --note for a longer one.",
             ),
             (
                 b"nedeed\x1b[D\x1b[D",
@@ -1066,8 +1068,9 @@ End-Date: 2026-03-14  10:20:40
 
     #[test]
     fn saves_a_typed_note_with_a_tab_or_of_the_longest_whole_line() {
-        let longest = "y".repeat(4_094);
-        for note in [longest.as_str(), "for\tthe lab"] {
+        // Characters are counted, not bytes.
+        let (longest, widest) = ("y".repeat(1_000), "\u{1f600}".repeat(1_000));
+        for note in [longest.as_str(), &widest, "for\tthe lab"] {
             let machine = Machine::new(LOG);
             let typed = format!("{note}\n");
             let ran = machine.ran(Some("terraform"), None, true, typed.as_bytes());
