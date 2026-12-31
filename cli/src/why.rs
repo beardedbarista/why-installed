@@ -459,8 +459,8 @@ fn typed_note(line: &[u8]) -> Result<&str, &'static str> {
     }
     let Ok(text) = str::from_utf8(line) else {
         return Err(
-            "a letter was only half deleted, which some terminals do. Type it again, or \
-             use --note.",
+            "part of it cannot be read. On some terminals, backspace deletes half a letter. \
+             Type it again, or use --note.",
         );
     };
     let note = text.trim();
@@ -1326,7 +1326,7 @@ End-Date: 2026-03-14  10:20:40
             ),
             (
                 b"caf\xff",
-                "a letter was only half deleted, which some terminals do. Type it again, or use --note.",
+                "part of it cannot be read. On some terminals, backspace deletes half a letter. Type it again, or use --note.",
             ),
         ];
         for &(line, why) in cases {
@@ -1423,7 +1423,7 @@ End-Date: 2026-03-14  10:20:40
             &[b"", b"pasted\n", b"more\n"],
         );
         let end = format!(
-            "{PROMPT}Not saved: a letter was only half deleted, which some terminals do. Type it again, or use --note.\n{AFTER}  pasted\n\
+            "{PROMPT}Not saved: part of it cannot be read. On some terminals, backspace deletes half a letter. Type it again, or use --note.\n{AFTER}  pasted\n\
              {PROMPT}{AFTER}  more\n"
         );
         assert!(ran.out.ends_with(&end), "{}", ran.out);
