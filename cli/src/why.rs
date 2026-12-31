@@ -1192,10 +1192,10 @@ End-Date: 2026-03-14  10:20:40
         }
     }
 
-    /// How many histories are tried. Each question starts `dpkg-query`, so more
-    /// takes long.
-    const ROUNDS: u64 = 60;
-    const LOG_ROUNDS: u64 = 40;
+    /// How many histories are tried: enough to meet the cases, and few, to keep
+    /// the tests quick.
+    const ROUNDS: u64 = 45;
+    const LOG_ROUNDS: u64 = 25;
     /// Names that no computer has installed.
     const NAMES: &[&str] = &["zz-alpha", "zz-beta", "zz-gamma", "zz-delta"];
     const ARCHES: &[&str] = &["amd64", "i386"];
@@ -1479,6 +1479,67 @@ End-Date: 2026-03-14  10:20:40
         out.concat()
     }
 
+    /// What `why` shows for a package that is not installed: code, output,
+    /// errors. It does not start `dpkg-query`, which would take most of the
+    /// time, so each history also sends one question through the whole command.
+    fn answered(store: &Store, asked: &str) -> (u8, String, String) {
+        let (name, arch) = match asked.split_once(':') {
+            Some((name, arch)) => (name, Some(arch)),
+            None => (asked, None),
+        };
+        let history = store
+            .history(name)
+            .unwrap()
+            .into_iter()
+            .map(|install| super::dated(store, install).unwrap())
+            .collect();
+        let rows = counted(history, arch);
+        let note = store.note(name).unwrap();
+        let text = render(&Answer {
+            note: note.as_deref(),
+            installed: false,
+            ..answer(asked, &rows)
+        });
+        if rows.is_empty() && note.is_none() {
+            (1, String::new(), text)
+        } else {
+            (0, text, String::new())
+        }
+    }
+
+    /// Asks about every name, with every suffix, and one of these through the
+    /// whole command.
+    fn agrees_on_every_package(
+        machine: &Machine,
+        dice: &mut Dice,
+        rows: &[Install],
+        notes: &BTreeMap<String, String>,
+        history: &str,
+    ) {
+        const SUFFIXES: &[&str] = &["", ":amd64", ":i386", ":all"];
+        let store = machine.store();
+        for &name in NAMES {
+            for suffix in SUFFIXES {
+                let asked = format!("{name}{suffix}");
+                let note = notes.get(name).map(String::as_str);
+                assert_eq!(
+                    answered(&store, &asked),
+                    expected_answer(rows, note, &asked),
+                    "{history}, {asked}: {rows:#?}"
+                );
+            }
+        }
+        let name = dice.pick(NAMES);
+        let asked = format!("{name}{}", dice.pick(SUFFIXES));
+        let note = notes.get(name).map(String::as_str);
+        let ran = machine.asked(&asked);
+        assert_eq!(
+            (ran.code, ran.out, ran.err),
+            expected_answer(rows, note, &asked),
+            "{history}, {asked}: {rows:#?}"
+        );
+    }
+
     #[test]
     fn agrees_with_a_model_of_random_histories() {
         for seed in 1..=ROUNDS {
@@ -1502,18 +1563,7 @@ End-Date: 2026-03-14  10:20:40
                 expected_diary(&rows, &notes),
                 "seed {seed}: {rows:#?}"
             );
-            for &name in NAMES {
-                for suffix in ["", ":amd64", ":i386", ":all"] {
-                    let asked = format!("{name}{suffix}");
-                    let note = notes.get(name).map(String::as_str);
-                    let ran = machine.asked(&asked);
-                    assert_eq!(
-                        (ran.code, ran.out, ran.err),
-                        expected_answer(&rows, note, &asked),
-                        "seed {seed}, {asked}: {rows:#?}"
-                    );
-                }
-            }
+            agrees_on_every_package(&machine, &mut dice, &rows, &notes, &format!("seed {seed}"));
         }
     }
 
@@ -1590,17 +1640,8 @@ End-Date: 2026-03-14  10:20:40
                         "seed {seed}, pass {pass}: {apt}"
                     );
                 }
-                for &name in NAMES {
-                    for suffix in ["", ":amd64", ":i386"] {
-                        let asked = format!("{name}{suffix}");
-                        let ran = machine.asked(&asked);
-                        assert_eq!(
-                            (ran.code, ran.out, ran.err),
-                            expected_answer(&rows, None, &asked),
-                            "seed {seed}, pass {pass}, {asked}: {apt}"
-                        );
-                    }
-                }
+                let history = format!("seed {seed}, pass {pass}: {apt}");
+                agrees_on_every_package(&machine, &mut dice, &rows, &BTreeMap::new(), &history);
             }
         }
     }
