@@ -1355,7 +1355,9 @@ scenario_new-logs() {
     "$(find "${history%/*}" -name 'history.log.*.gz' | wc -l)"
 
   # Apt goes on writing into the old log, so the next install is at position 0
-  # of a new one, and may be unknown. The one after it is not.
+  # of a new one, and may be unknown. The one after it is not. The 4 s let the
+  # log be rotated while apt still runs, and keep `during` and the first entry of
+  # the new log in different seconds, or `during` would rightly be unknown.
   package during 'sleep 4'
   package afterduring
   package settled
@@ -1376,6 +1378,9 @@ scenario_new-logs() {
     'logrotate -f /etc/trial-rotate.conf' | sudo tee /etc/apt/apt.conf.d/92rotate >/dev/null
   package between
   package afterbetween
+  # `settled` was the last install of its log, and `between` begins the next
+  # one. Had both started in one second, `settled` would rightly be unknown.
+  sleep 1
   touch /tmp/rotate-now
   must between
   rm /tmp/rotate-now
