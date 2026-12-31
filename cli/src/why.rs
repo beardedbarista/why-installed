@@ -356,23 +356,50 @@ fn one(
     Ok(code)
 }
 
-/// Asks for a note and reads one line. `None` if nothing was typed, or input
-/// ended before the line did.
-fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Option<String>, Failure> {
-    write!(out, "No note yet. Why did you install it? > ")?;
-    out.flush()?;
-    let mut line = String::new();
-    input.read_line(&mut line).map_err(|cause| Error::Usage {
-        command: "why-installed why".to_string(),
-        cause: format!("the note was not saved, as it could not be read: {cause}").into(),
-    })?;
-    if !line.ends_with('\n') {
-        // So that the shell's prompt starts on a line of its own.
-        writeln!(out)?;
-        return Ok(None);
+/// A terminal passes on no more of one line than this and drops the rest, so a
+/// line that is this long may have been cut.
+const CUT_LINE: usize = 4_095;
+
+/// Why a typed line cannot be saved, or else the note in it, without the spaces
+/// around it.
+fn typed_note(line: &[u8]) -> Result<&str, &'static str> {
+    if line.len() >= CUT_LINE {
+        return Err("a line this long may be cut by the terminal. Use --note.");
     }
-    let note = line.trim();
-    Ok((!note.is_empty()).then(|| note.to_string()))
+    let Ok(text) = str::from_utf8(line) else {
+        return Err("it is not readable text.");
+    };
+    let note = text.trim();
+    // Arrows and other keys that edit a line arrive as control characters.
+    if note.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("keys such as the arrows cannot be used here.");
+    }
+    Ok(note)
+}
+
+/// Asks for a note until a line can be saved as it was typed. `None` if nothing
+/// was typed, or input ended before the line did.
+fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Option<String>, Failure> {
+    loop {
+        write!(out, "No note yet. Why did you install it? > ")?;
+        out.flush()?;
+        let mut line = Vec::new();
+        input
+            .read_until(b'\n', &mut line)
+            .map_err(|cause| Error::Usage {
+                command: "why-installed why".to_string(),
+                cause: format!("the note was not saved, as it could not be read: {cause}").into(),
+            })?;
+        if line.pop_if(|&mut byte| byte == b'\n').is_none() {
+            // So that the shell's prompt starts on a line of its own.
+            writeln!(out)?;
+            return Ok(None);
+        }
+        match typed_note(&line) {
+            Ok(note) => return Ok((!note.is_empty()).then(|| note.to_string())),
+            Err(why) => writeln!(out, "Not saved: {why}")?,
+        }
+    }
 }
 
 /// Lists every install.
@@ -936,11 +963,6 @@ End-Date: 2026-03-14  10:20:40
             assert!(ran.out.ends_with(&format!("{PROMPT}\n")), "{}", ran.out);
             assert_eq!(machine.note("terraform"), None);
         }
-        let ran = machine.ran(Some("terraform"), None, true, b"caf\xff\n");
-        assert_eq!(ran.code, 2);
-        assert!(ran.err.contains("not saved"), "{}", ran.err);
-        assert_eq!(machine.note("terraform"), None);
-
         let ran = machine.ran(Some("terraform"), None, true, b" for the lab \nmore\n");
         assert_eq!(ran.code, 0);
         assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
@@ -956,6 +978,57 @@ End-Date: 2026-03-14  10:20:40
         for package in [Some("terrafrom"), None] {
             let ran = machine.ran(package, None, true, b"typed\n");
             assert!(!ran.out.contains('>'), "{}", ran.out);
+        }
+    }
+
+    #[test]
+    fn asks_again_for_a_note_it_cannot_save_as_typed() {
+        let long = vec![b'y'; 4_095];
+        let cases: &[(&[u8], &str)] = &[
+            (
+                &long,
+                "a line this long may be cut by the terminal. Use --note.",
+            ),
+            (
+                b"nedeed\x1b[D\x1b[D",
+                "keys such as the arrows cannot be used here.",
+            ),
+            (
+                b"one\x7ftwo",
+                "keys such as the arrows cannot be used here.",
+            ),
+            (b"caf\xff", "it is not readable text."),
+        ];
+        for &(line, why) in cases {
+            let machine = Machine::new(LOG);
+            let again = format!("{PROMPT}Not saved: {why}\n{PROMPT}");
+            // Enter alone, and the end of input.
+            for (end, tail) in [(&b"\n"[..], ""), (b"", "\n")] {
+                let typed = [line, b"\n", end].concat();
+                let ran = machine.ran(Some("terraform"), None, true, &typed);
+                assert_eq!((ran.code, ran.err.as_str()), (0, ""), "{why}");
+                assert!(ran.out.ends_with(&format!("{again}{tail}")), "{}", ran.out);
+                assert_eq!(machine.note("terraform"), None);
+            }
+            let typed = [line, b"\nfor the lab\n"].concat();
+            let ran = machine.ran(Some("terraform"), None, true, &typed);
+            assert!(ran.out.ends_with(&again), "{}", ran.out);
+            assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
+            // The exit code stays the one of the answer.
+            let typed = [line, b"\n\n"].concat();
+            assert_eq!(machine.ran(Some("dpkg"), None, true, &typed).code, 1);
+        }
+    }
+
+    #[test]
+    fn saves_a_typed_note_with_a_tab_or_of_the_longest_whole_line() {
+        let longest = "y".repeat(4_094);
+        for note in [longest.as_str(), "for\tthe lab"] {
+            let machine = Machine::new(LOG);
+            let typed = format!("{note}\n");
+            let ran = machine.ran(Some("terraform"), None, true, typed.as_bytes());
+            assert_eq!(ran.code, 0);
+            assert_eq!(machine.note("terraform").as_deref(), Some(note));
         }
     }
 
@@ -1584,7 +1657,6 @@ End-Date: 2026-03-14  10:20:40
     /// without a word, while it still shows all of them. So a line that long may
     /// have been cut, and saving it silently loses the end of the note.
     #[test]
-    #[ignore = "fails: a note the terminal cut at 4095 bytes is saved as if whole"]
     fn does_not_save_a_note_the_terminal_may_have_cut_without_saying() {
         let machine = Machine::new(LOG);
         let mut line = vec![b'y'; 4_095];
