@@ -418,7 +418,8 @@ damaged log entries, which is given only when there is no row.
   input with Ctrl-D, saves nothing.
 - A typed line that may not be what was meant is not saved. The prompt says why and
   asks again: one of more than 1,000 characters; one with a control character other
-  than a tab, as from the arrow keys; and one that is not UTF-8.
+  than a tab, as from the arrow keys; and one that is not UTF-8, for which it says
+  that a letter was only half deleted.
 - Lines that already wait in the terminal are never a note. Right before the first
   question it takes them and shows them under `Typed before the question, so not
   used:`. After each line that it reads, and a moment of about 50 ms for a pasted

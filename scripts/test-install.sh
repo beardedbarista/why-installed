@@ -1085,7 +1085,7 @@ $prompt" "$out"
   asked_again 'a line the terminal cuts' "$(printf 'y%.0s' {1..5000})" \
     'a typed note can have 1,000 characters at most. Use --note for a longer one.'
   asked_again 'arrow keys' 'nedeed\033[D\033[D' 'keys such as the arrows cannot be used here.'
-  asked_again 'text that is not UTF-8' 'caf\377' 'it is not readable text.'
+  asked_again 'text that is not UTF-8' 'caf\377' 'a letter was only half deleted, which some terminals do. Type it again, or use --note.'
 
   check_typed_ahead
 

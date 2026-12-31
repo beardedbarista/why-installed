@@ -454,7 +454,10 @@ fn typed_note(line: &[u8]) -> Result<&str, &'static str> {
         return Err("a typed note can have 1,000 characters at most. Use --note for a longer one.");
     }
     let Ok(text) = str::from_utf8(line) else {
-        return Err("it is not readable text.");
+        return Err(
+            "a letter was only half deleted, which some terminals do. Type it again, or \
+             use --note.",
+        );
     };
     let note = text.trim();
     // Arrows and other keys that edit a line arrive as control characters.
@@ -1306,7 +1309,10 @@ End-Date: 2026-03-14  10:20:40
                 b"one\x7ftwo",
                 "keys such as the arrows cannot be used here.",
             ),
-            (b"caf\xff", "it is not readable text."),
+            (
+                b"caf\xff",
+                "a letter was only half deleted, which some terminals do. Type it again, or use --note.",
+            ),
         ];
         for &(line, why) in cases {
             let machine = Machine::new(LOG);
@@ -1402,7 +1408,7 @@ End-Date: 2026-03-14  10:20:40
             &[b"", b"pasted\n", b"more\n"],
         );
         let end = format!(
-            "{PROMPT}Not saved: it is not readable text.\n{AFTER}  pasted\n\
+            "{PROMPT}Not saved: a letter was only half deleted, which some terminals do. Type it again, or use --note.\n{AFTER}  pasted\n\
              {PROMPT}{AFTER}  more\n"
         );
         assert!(ran.out.ends_with(&end), "{}", ran.out);

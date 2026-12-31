@@ -116,6 +116,9 @@ dist/why-installed why jq --note "reading API replies"
 dist/why-installed why
 ```
 
+On some terminals, such as inside `docker exec`, backspace over a letter like é
+deletes half of it. `why` then asks again, and `--note` avoids it.
+
 ```
 $ dist/why-installed why
 2026-03-14 10:20 | apt install jq | folder /home/sam/web
