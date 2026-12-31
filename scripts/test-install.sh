@@ -975,7 +975,8 @@ check_killed_upgrades() {
     cp /tmp/version-1.db "$copy"
     (cd /tmp && XDG_DATA_HOME=/tmp/killed timeout --signal=KILL "$(printf '0.%03d' "$delay")" \
       /work/dist/why-installed why hello </dev/null >/dev/null 2>&1) || true
-    [[ $(sqlite3 "$copy" 'PRAGMA integrity_check') == ok &&
+    # The killed `why` can still be exiting, and holds its lock until it is gone.
+    [[ $(sqlite3 -cmd '.timeout 15000' "$copy" 'PRAGMA integrity_check') == ok &&
       $(sqlite3 "$copy" 'PRAGMA user_version') == [12] &&
       -z $(comm -23 <(echo "$before") <(contents "$copy")) ]] || wrong+=" $delay"
   done
