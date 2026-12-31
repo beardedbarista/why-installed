@@ -806,6 +806,18 @@ scenario_why() {
   folder:  /home/sam/web
   source:  apt log" '' libjq1
 
+  # An apt that does have `why`, invented.
+  mkdir -p /tmp/fake-apt
+  printf '#!/bin/sh\necho "jq Depends $2"\n' >/tmp/fake-apt/apt
+  chmod +x /tmp/fake-apt/apt
+  PATH=/tmp/fake-apt:$PATH check_why 'what apt why says follows' 0 "libjq1: installed $jq
+  came along with: apt-get install -y jq
+  folder:  /home/sam/web
+  source:  apt log
+    jq Depends libjq1" '' libjq1
+  PATH=/tmp/fake-apt:$PATH check_why 'apt why is for packages that came along' 0 \
+    "$answer" '' hello
+
   run_why
   same 'the diary: exit code' 0 "$status"
   same 'the diary: errors' '' "$err"
@@ -841,6 +853,14 @@ $prompt" "$out"
   # A line break follows the prompt, which $( ) takes off `out`.
   same 'Ctrl-D: the prompt ends its line' "$prompt"$'\r' "$(tail -n 1 "$terminal")"
   same 'Ctrl-D: no note' '' "$(note_of hello)"
+
+  at_terminal '   \n' "$program_why why hello"
+  same 'only spaces: exit code' 0 "$status"
+  same 'only spaces: no note' '' "$(note_of hello)"
+
+  at_terminal '\003' "$program_why why hello"
+  same 'Ctrl-C: exit code' 130 "$status"
+  same 'Ctrl-C: no note' '' "$(note_of hello)"
 
   # With the output in a file there is nobody to read a question.
   at_terminal 'unasked\n' "$program_why why hello >/tmp/redirected"

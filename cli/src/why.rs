@@ -1048,4 +1048,598 @@ End-Date: 2026-03-14  10:20:40
         assert_eq!((ran.code, ran.out.as_str()), (0, ""));
         assert!(ran.err.contains("`why-installed import`"), "{}", ran.err);
     }
+
+    // Random small histories, checked against a model that shares no code with
+    // `why`: it is written from the description of the command.
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 >> 32)
+                .unwrap()
+                .checked_rem(limit)
+                .unwrap()
+        }
+
+        fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())].clone()
+        }
+
+        /// `None` once in `one_in`.
+        fn maybe<T: Clone>(&mut self, one_in: usize, from: &[T]) -> Option<T> {
+            (self.below(one_in) != 0).then(|| self.pick(from))
+        }
+    }
+
+    /// How many histories are tried. Each question starts `dpkg-query`, so more
+    /// takes long.
+    const ROUNDS: u64 = 60;
+    const LOG_ROUNDS: u64 = 40;
+    /// Names that no computer has installed.
+    const NAMES: &[&str] = &["zz-alpha", "zz-beta", "zz-gamma", "zz-delta"];
+    const ARCHES: &[&str] = &["amd64", "i386"];
+    const COMMANDS: &[&str] = &[
+        "apt install one",
+        "apt install two -y",
+        "apt-get install 'three'",
+        "apt install a\u{1b}[2Jb\nc",
+    ];
+    const FOLDERS: &[&str] = &["/home/sam/web", "/home/kim/lab", "/srv/x\ty"];
+    const NOTES: &[&str] = &["for the lab", "say \"hi\"\nnow", "caf\u{e9} \u{1f600}"];
+    /// 2026-03-14 00:00:00 UTC.
+    const DAY: i64 = 1_773_446_400;
+
+    /// A few minutes after ten, on that day.
+    fn minute(number: usize) -> i64 {
+        let after_ten = i64::try_from(number).unwrap().saturating_mul(60);
+        DAY.saturating_add(36_000).saturating_add(after_ten)
+    }
+
+    /// The time of day of a time on that day, in UTC.
+    fn clock(time: i64) -> String {
+        let seconds = time.saturating_sub(DAY);
+        assert!((0..86_400).contains(&seconds));
+        format!(
+            "2026-03-14 {:02}:{:02}",
+            seconds.div_euclid(3_600),
+            seconds / 60 % 60
+        )
+    }
+
+    /// Control characters written out.
+    fn written(text: &str) -> String {
+        text.chars()
+            .map(|c| match c {
+                '\n' => "\\n".to_string(),
+                '\t' => "\\t".to_string(),
+                '\r' => "\\r".to_string(),
+                c if u32::from(c) < 32 || (127..160).contains(&u32::from(c)) => {
+                    format!("\\u{{{:x}}}", u32::from(c))
+                }
+                c => c.to_string(),
+            })
+            .collect()
+    }
+
+    /// The rows in the order they are saved, which is the order of their ids.
+    fn history(dice: &mut Dice) -> Vec<Install> {
+        let mut rows: Vec<Install> = Vec::new();
+        let mut runs: Vec<(i64, Option<&str>)> = Vec::new();
+        for _ in 0..dice.below(7) {
+            // Few times, so that runs often share one.
+            let wall = minute(dice.below(4));
+            let command = dice.maybe(6, COMMANDS);
+            if runs.contains(&(wall, command)) {
+                continue;
+            }
+            runs.push((wall, command));
+            let off: i64 = dice.pick(&[-3_600, 0, 0, 0, 3_600]);
+            let time = (dice.below(5) != 0).then_some(wall.saturating_sub(off));
+            let folder = dice.maybe(3, FOLDERS).map(str::to_string);
+            let uid = dice.maybe(4, &[0, 1000, 1001]);
+            let mut taken = Vec::new();
+            for _ in 0..=dice.below(4) {
+                let package = dice.pick(NAMES);
+                let arch = dice.pick(ARCHES);
+                if taken.contains(&(package, arch)) {
+                    continue;
+                }
+                taken.push((package, arch));
+                rows.push(Install {
+                    package: package.to_string(),
+                    arch: Some(arch.to_string()),
+                    version: Some("1.0".to_string()),
+                    time,
+                    local_time: Some(format!("{}:30", clock(wall))),
+                    utc_offset: None,
+                    command: command.map(str::to_string),
+                    folder: folder.clone(),
+                    uid,
+                    automatic: dice.maybe(8, &[true, false]),
+                    source: Source::AptLog,
+                });
+            }
+        }
+        for &package in NAMES {
+            if dice.below(3) != 0 {
+                continue;
+            }
+            let wall = minute(dice.below(4));
+            let row = Install {
+                package: package.to_string(),
+                arch: None,
+                version: None,
+                time: (dice.below(3) != 0).then_some(wall),
+                local_time: None,
+                utc_offset: None,
+                command: dice.maybe(8, COMMANDS).map(str::to_string),
+                folder: None,
+                uid: None,
+                automatic: None,
+                source: Source::ShellHistory,
+            };
+            // Anywhere among the others.
+            let at = dice.below(rows.len().saturating_add(1));
+            rows.insert(at, row);
+        }
+        rows
+    }
+
+    /// What a row is ordered by: its time, or apt's text read as UTC.
+    fn when(row: &Install) -> Option<i64> {
+        row.time.or_else(|| {
+            let local = row.local_time.as_deref()?;
+            let part = |at: std::ops::Range<usize>| local.get(at).unwrap().parse::<i64>().unwrap();
+            let seconds = [(11..13, 3_600), (14..16, 60), (17..19, 1)];
+            Some(seconds.into_iter().fold(DAY, |sum, (at, each)| {
+                sum.saturating_add(part(at).saturating_mul(each))
+            }))
+        })
+    }
+
+    fn time_shown(row: &Install) -> String {
+        match row.source {
+            Source::AptLog => row.local_time.as_deref().map_or_else(
+                || "unknown".to_string(),
+                |local| local.chars().take(16).collect(),
+            ),
+            Source::ShellHistory => row.time.map_or_else(|| "unknown".to_string(), clock),
+        }
+    }
+
+    fn known(fact: Option<&str>) -> String {
+        fact.map_or_else(|| "unknown".to_string(), written)
+    }
+
+    fn run_of(row: &Install) -> (bool, Option<String>, Option<i64>, Option<String>) {
+        (
+            row.source == Source::AptLog,
+            row.local_time.clone(),
+            row.time,
+            row.command.clone(),
+        )
+    }
+
+    /// The answer for a package that is not installed: code, output, errors.
+    fn expected_answer(rows: &[Install], note: Option<&str>, asked: &str) -> (u8, String, String) {
+        let (name, arch) = match asked.split_once(':') {
+            Some((name, "all")) => (name, None),
+            Some((name, arch)) => (name, Some(arch)),
+            None => (asked, None),
+        };
+        let mine: Vec<(usize, &Install)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.package == name)
+            .collect();
+        let logged = mine.iter().any(|(_, row)| row.source == Source::AptLog);
+        let mut counted: Vec<(usize, &Install)> = mine
+            .into_iter()
+            .filter(|(_, row)| !logged || row.source == Source::AptLog)
+            .filter(|(_, row)| arch.is_none() || row.arch.is_none() || row.arch.as_deref() == arch)
+            .collect();
+        // The latest first, undated last, the one saved last first.
+        counted.sort_by_key(|&(id, row)| {
+            (
+                when(row).is_none(),
+                std::cmp::Reverse(when(row)),
+                std::cmp::Reverse(id),
+            )
+        });
+        let mut runs = Vec::new();
+        for (_, row) in &counted {
+            if !runs.contains(&run_of(row)) {
+                runs.push(run_of(row));
+            }
+        }
+        let note = note.map(|note| format!("  note:    {}\n", written(note)));
+        let Some(latest) = runs.first() else {
+            let first = format!("{} is not installed and has no record.\n", written(asked));
+            return match note {
+                Some(note) => (0, first + &note, String::new()),
+                None => (1, String::new(), first),
+            };
+        };
+        let in_it: Vec<&Install> = counted
+            .iter()
+            .map(|&(_, row)| row)
+            .filter(|row| run_of(row) == *latest)
+            .collect();
+        let came_along = in_it.iter().all(|row| row.automatic == Some(true));
+        let row = in_it[0];
+        let mut out = vec![format!(
+            "{}: installed {}\n",
+            written(asked),
+            time_shown(row)
+        )];
+        let label = if came_along {
+            "came along with:"
+        } else {
+            "command:"
+        };
+        out.push(format!("  {label} {}\n", known(row.command.as_deref())));
+        out.push(format!("  folder:  {}\n", known(row.folder.as_deref())));
+        out.push(
+            match row.source {
+                Source::AptLog => "  source:  apt log\n",
+                Source::ShellHistory => "  source:  bash history\n",
+            }
+            .to_string(),
+        );
+        out.extend(note);
+        match runs.len().saturating_sub(1) {
+            0 => {}
+            1 => out.push("  1 earlier install\n".to_string()),
+            earlier => out.push(format!("  {earlier} earlier installs\n")),
+        }
+        out.push("  It is not installed now.\n".to_string());
+        (0, out.concat(), String::new())
+    }
+
+    fn expected_diary(rows: &[Install], notes: &BTreeMap<String, String>) -> String {
+        let logged: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.source == Source::AptLog)
+            .map(|row| row.package.as_str())
+            .collect();
+        let mut ordered: Vec<(usize, &Install)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.source == Source::AptLog || !logged.contains(&row.package.as_str())
+            })
+            .collect();
+        ordered.sort_by_key(|&(id, row)| (when(row).is_none(), when(row), id));
+        let mut runs = Vec::new();
+        for (_, row) in &ordered {
+            if !runs.contains(&run_of(row)) {
+                runs.push(run_of(row));
+            }
+        }
+        let mut out = Vec::new();
+        for run in runs {
+            let in_it: Vec<&Install> = ordered
+                .iter()
+                .map(|&(_, row)| row)
+                .filter(|row| run_of(row) == run)
+                .collect();
+            out.push(format!(
+                "{} | {} | folder {}\n",
+                time_shown(in_it[0]),
+                known(in_it[0].command.as_deref()),
+                known(in_it[0].folder.as_deref()),
+            ));
+            let mut names: Vec<&str> = Vec::new();
+            for row in &in_it {
+                if !names.contains(&row.package.as_str()) {
+                    names.push(&row.package);
+                }
+            }
+            let came = |name: &str| {
+                in_it
+                    .iter()
+                    .filter(|row| row.package == name)
+                    .all(|row| row.automatic == Some(true))
+            };
+            for (label, wanted) in [("", false), ("came along: ", true)] {
+                let listed: Vec<String> = names
+                    .iter()
+                    .filter(|name| came(name) == wanted)
+                    .map(|&name| match notes.get(name) {
+                        Some(note) => format!("{name} ({})", written(note)),
+                        None => name.to_string(),
+                    })
+                    .collect();
+                if !listed.is_empty() {
+                    out.push(format!("  {label}{}\n", listed.join(" ")));
+                }
+            }
+        }
+        out.concat()
+    }
+
+    #[test]
+    fn agrees_with_a_model_of_random_histories() {
+        for seed in 1..=ROUNDS {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let rows = history(&mut dice);
+            // No logs, so that only the saved rows count.
+            let machine = Machine::new("");
+            machine.store().save(&rows).unwrap();
+            let mut notes = BTreeMap::new();
+            for &name in NAMES {
+                if dice.below(3) == 0 {
+                    let note = dice.pick(NOTES);
+                    machine.store().set_note(name, note).unwrap();
+                    notes.insert(name.to_string(), note.to_string());
+                }
+            }
+            let ran = machine.ran(None, None, false, b"");
+            assert_eq!(ran.code, 0, "seed {seed}: {}", ran.err);
+            assert_eq!(
+                ran.out,
+                expected_diary(&rows, &notes),
+                "seed {seed}: {rows:#?}"
+            );
+            for &name in NAMES {
+                for suffix in ["", ":amd64", ":i386", ":all"] {
+                    let asked = format!("{name}{suffix}");
+                    let note = notes.get(name).map(String::as_str);
+                    let ran = machine.asked(&asked);
+                    assert_eq!(
+                        (ran.code, ran.out, ran.err),
+                        expected_answer(&rows, note, &asked),
+                        "seed {seed}, {asked}: {rows:#?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same through apt's log and the hook's, where every run has a time of
+    /// its own, so that each has one right folder.
+    #[test]
+    fn never_shows_the_facts_of_another_run() {
+        for seed in 1..=LOG_ROUNDS {
+            let mut dice = Dice(seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1);
+            let (mut apt, mut hooks) = (String::new(), Vec::new());
+            let mut rows = Vec::new();
+            for hour in 0..dice.below(9) {
+                let wall = DAY + 3_600 * i64::try_from(hour).unwrap() + 600;
+                let command = dice.pick(&["apt install one", "apt install two -y"]);
+                let uid: u32 = dice.pick(&[1000, 1001]);
+                // Sometimes the hook did not run.
+                let folder = dice.maybe(3, &["/home/sam/web", "/home/kim/lab", "/opt/z"]);
+                let start = format!("{}:00", clock(wall));
+                if let Some(folder) = folder {
+                    let line = hook::HookLine {
+                        time: wall - 1,
+                        offset: Some(0),
+                        uid,
+                        folder: folder.as_bytes().to_vec(),
+                        command: command.as_bytes().to_vec(),
+                    };
+                    hooks.extend(line.encode());
+                }
+                let mut list = Vec::new();
+                let mut taken = Vec::new();
+                for _ in 0..=dice.below(4) {
+                    let package = dice.pick(NAMES);
+                    let arch = dice.pick(ARCHES);
+                    if taken.contains(&(package, arch)) {
+                        continue;
+                    }
+                    taken.push((package, arch));
+                    let automatic = dice.below(2) == 0;
+                    let mark = if automatic { ", automatic" } else { "" };
+                    list.push(format!("{package}:{arch} (1.0{mark})"));
+                    rows.push(Install {
+                        package: package.to_string(),
+                        arch: Some(arch.to_string()),
+                        version: Some("1.0".to_string()),
+                        time: Some(wall),
+                        local_time: Some(start.clone()),
+                        utc_offset: None,
+                        command: Some(command.to_string()),
+                        folder: folder.map(str::to_string),
+                        uid: Some(uid),
+                        automatic: Some(automatic),
+                        source: Source::AptLog,
+                    });
+                }
+                apt.extend([format!(
+                    "Start-Date: {}\nCommandline: {command}\nRequested-By: x ({uid})\n\
+                     Install: {}\nEnd-Date: {}\n\n",
+                    start.replacen(' ', "  ", 1),
+                    list.join(", "),
+                    start.replacen(' ', "  ", 1),
+                )]);
+            }
+            let machine = Machine::new(&apt);
+            std::fs::write(&machine.paths.hook_log, &hooks).unwrap();
+            // Twice: a second reading of the same logs changes nothing.
+            for pass in 0..2 {
+                let ran = machine.ran(None, None, false, b"");
+                if rows.is_empty() {
+                    assert_eq!(ran.out, "", "seed {seed}");
+                } else {
+                    assert_eq!(
+                        ran.out,
+                        expected_diary(&rows, &BTreeMap::new()),
+                        "seed {seed}, pass {pass}: {apt}"
+                    );
+                }
+                for &name in NAMES {
+                    for suffix in ["", ":amd64", ":i386"] {
+                        let asked = format!("{name}{suffix}");
+                        let ran = machine.asked(&asked);
+                        assert_eq!(
+                            (ran.code, ran.out, ran.err),
+                            expected_answer(&rows, None, &asked),
+                            "seed {seed}, pass {pass}, {asked}: {apt}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A person who types `line` only after `meanwhile` has run, which stands
+    /// for whatever else happens while the question waits.
+    struct Slow<F: FnMut()> {
+        meanwhile: Option<F>,
+        line: &'static [u8],
+    }
+
+    impl<F: FnMut()> std::io::Read for Slow<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = std::io::BufRead::fill_buf(self)?.read(buf)?;
+            std::io::BufRead::consume(self, read);
+            Ok(read)
+        }
+    }
+
+    impl<F: FnMut()> std::io::BufRead for Slow<F> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if let Some(mut meanwhile) = self.meanwhile.take() {
+                meanwhile();
+            }
+            Ok(self.line)
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.line = &self.line[amount..];
+        }
+    }
+
+    /// The exit code of `why terraform` for a person who types `line` after
+    /// `meanwhile`.
+    fn answered_slowly(machine: &Machine, line: &'static [u8], meanwhile: impl FnMut()) -> u8 {
+        let mut input = Slow {
+            meanwhile: Some(meanwhile),
+            line,
+        };
+        let person = Person {
+            input: &mut input,
+            at_terminal: true,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            &machine.paths,
+            Some("terraform"),
+            None,
+            person,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().ends_with(PROMPT));
+        code
+    }
+
+    #[test]
+    fn holds_no_lock_while_the_question_waits() {
+        let machine = Machine::new(LOG);
+        let path = machine.paths.database.clone();
+        let code = answered_slowly(&machine, b"for the lab\n", || {
+            // Another copy gets the write lock at once, not after a wait.
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other
+                .execute_batch(
+                    "BEGIN EXCLUSIVE;
+                     INSERT INTO notes (package, text, written) VALUES ('hello', 'hi', 0);
+                     COMMIT;",
+                )
+                .unwrap();
+        });
+        assert_eq!(code, 0);
+        assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
+        assert_eq!(machine.note("hello").as_deref(), Some("hi"));
+    }
+
+    /// An import holds the write lock for a moment.
+    #[test]
+    fn keeps_a_note_typed_while_another_copy_writes() {
+        let machine = Machine::new(LOG);
+        let path = machine.paths.database.clone();
+        let mut writer = None;
+        let code = answered_slowly(&machine, b"for the lab\n", || {
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                other.execute_batch("COMMIT").unwrap();
+            }));
+        });
+        writer.unwrap().join().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
+    }
+
+    /// A terminal hands over at most 4095 bytes of one line and drops the rest
+    /// without a word, while it still shows all of them. So a line that long may
+    /// have been cut, and saving it silently loses the end of the note.
+    #[test]
+    #[ignore = "fails: a note the terminal cut at 4095 bytes is saved as if whole"]
+    fn does_not_save_a_note_the_terminal_may_have_cut_without_saying() {
+        let machine = Machine::new(LOG);
+        let mut line = vec![b'y'; 4_095];
+        line.push(b'\n');
+        let ran = machine.ran(Some("terraform"), None, true, &line);
+        assert!(
+            machine.note("terraform").is_none() || !ran.err.is_empty(),
+            "saved without a word, exit {}",
+            ran.code
+        );
+    }
+
+    /// Rows are of one run only if time text, time and command all agree.
+    #[test]
+    fn tells_runs_apart_by_time_text_time_and_command() {
+        let mut first = terraform();
+        first.install.time = Some(100);
+        let mut other_text = first.clone();
+        other_text.install.local_time = Some("2026-03-14 10:21:30".to_string());
+        let mut other_time = first.clone();
+        other_time.install.time = Some(200);
+        let mut other_command = first.clone();
+        other_command.install.command = Some("apt install terraform -y".to_string());
+        for mut second in [other_text, other_time, other_command] {
+            second.install.arch = Some("i386".to_string());
+            let rows = vec![first.clone(), second];
+            assert_eq!(counted(rows.clone(), None).len(), 2, "{rows:#?}");
+            let shown = render_diary(&rows, &BTreeMap::new());
+            let blocks = shown.lines().filter(|line| line.contains(" | ")).count();
+            assert_eq!(blocks, 2, "{shown}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_note_on_the_name_when_asked_with_an_architecture() {
+        let machine = Machine::new(LOG);
+        let ran = machine.ran(Some("hello:amd64"), None, true, b"greetings\n");
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert_eq!(machine.note("hello").as_deref(), Some("greetings"));
+        assert_eq!(machine.note("hello:amd64"), None);
+        for name in ["hello", "hello:amd64", "hello:all"] {
+            let ran = machine.ran(Some(name), None, true, b"typed\n");
+            assert!(ran.out.contains("  note:    greetings\n"), "{}", ran.out);
+            assert!(!ran.out.contains(PROMPT), "{}", ran.out);
+        }
+    }
+
+    #[test]
+    fn escapes_a_package_name_in_the_diary() {
+        let rows = [row(
+            "bad\u{1b}[2J\rname",
+            "2026-03-14 10:20",
+            "apt install it",
+        )];
+        let shown = render_diary(&rows, &BTreeMap::new());
+        assert!(shown.ends_with("\n  bad\\u{1b}[2J\\rname\n"), "{shown}");
+    }
 }
