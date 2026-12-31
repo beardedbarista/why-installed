@@ -1441,6 +1441,25 @@ mod tests {
         assert_eq!(user_version(&new), 2);
     }
 
+    /// How many writes have been committed, from the database's header.
+    fn commits(scratch: &Scratch) -> u32 {
+        let header = fs::read(scratch.database()).unwrap();
+        u32::from_be_bytes(header[24..28].try_into().unwrap())
+    }
+
+    /// The column and the version go in together. A kill between two commits
+    /// would leave a version 1 database with the column, which no later run
+    /// could upgrade.
+    #[test]
+    fn upgrades_in_one_transaction() {
+        let scratch = Scratch::new();
+        version_1(&scratch);
+        let before = commits(&scratch);
+        scratch.store();
+        assert_eq!(user_version(&scratch), 2);
+        assert_eq!(commits(&scratch), before + 1);
+    }
+
     #[test]
     fn a_later_import_fills_in_whether_an_old_row_failed() {
         let scratch = Scratch::new();

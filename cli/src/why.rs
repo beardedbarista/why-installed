@@ -839,6 +839,32 @@ mod tests {
         assert_eq!(kept[0].install.failed, Some(true));
     }
 
+    /// Either order of the two rows, and every value of each.
+    #[test]
+    fn one_run_is_unknown_unless_one_row_failed_or_both_did_not() {
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        for (first, second, together) in [
+            (YES, YES, YES),
+            (YES, NO, YES),
+            (YES, None, YES),
+            (NO, NO, NO),
+            (NO, None, None),
+            (None, None, None),
+        ] {
+            for (one, other) in [(first, second), (second, first)] {
+                let mut amd64 = terraform();
+                amd64.install.failed = one;
+                let mut i386 = terraform();
+                i386.install.arch = Some("i386".to_string());
+                i386.install.failed = other;
+                let kept = counted(vec![amd64, i386], None);
+                assert_eq!(kept.len(), 1);
+                assert_eq!(kept[0].install.failed, together, "{one:?} {other:?}");
+            }
+        }
+    }
+
     #[test]
     fn diary_marks_a_run_that_logged_an_error() {
         let mut failed = terraform();
