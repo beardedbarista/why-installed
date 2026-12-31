@@ -760,23 +760,89 @@ apt_time() {
 prompt='No note yet. Why did you install it? > '
 terminal=/tmp/terminal
 
-# at_terminal KEYS COMMAND: runs COMMAND at a pseudo-terminal, types KEYS (as
-# for printf) once it has asked, and sets `status` and `out`.
+# wait_for TEXT: waits up to 10 s until the terminal has shown TEXT.
+wait_for() {
+  for _ in {1..100}; do
+    ! grep -qF -- "$1" "$terminal" 2>/dev/null || break
+    sleep 0.1
+  done
+}
+
+# type_keys KEYS: types KEYS, written as for printf.
+type_keys() {
+  # shellcheck disable=SC2059 # the keys are the format, for their escapes
+  printf "$1"
+}
+
+# at_terminal KEYS COMMAND [LATER]: runs COMMAND at a pseudo-terminal, types
+# KEYS once it has asked and LATER a second after, and sets `status` and `out`.
 at_terminal() {
   rm -f "$terminal"
   status=0
   # The typing is not part of a pipeline: a command that ends before it has
   # been typed at would make it fail, and that says nothing about the command.
   (cd /tmp && timeout 30 script -qefc "$2" /dev/null) >"$terminal" < <(
-    for _ in {1..100}; do
-      ! grep -qF -- "$prompt" "$terminal" 2>/dev/null || break
-      sleep 0.1
-    done
-    # shellcheck disable=SC2059
-    printf "$1"
+    wait_for "$prompt"
+    type_keys "$1"
     sleep 1
+    if [[ -n ${3-} ]]; then
+      type_keys "$3"
+      sleep 1
+    fi
   ) || status=$?
   out=$(tr -d '\r' <"$terminal")
+}
+
+# in_shell KEYS [ANSWER]: types KEYS, all at once, at an interactive shell at a
+# pseudo-terminal, and ANSWER once `why` asks. Then leaves the shell, and sets
+# `out`.
+in_shell() {
+  rm -f "$terminal" /tmp/ran-*
+  (cd /tmp && HISTFILE=/dev/null timeout 30 script -qfc 'bash --norc --noprofile -i' /dev/null) \
+    >"$terminal" < <(
+    wait_for 'bash-'
+    type_keys "$1"
+    if [[ -n ${2-} ]]; then
+      wait_for "$prompt"
+      type_keys "$2"
+    fi
+    sleep 2
+    type_keys 'exit\n'
+    sleep 1
+  ) || fail 'the shell at a pseudo-terminal' 'exit code 0' "$(cat "$terminal")"
+  out=$(tr -d '\r' <"$terminal")
+}
+
+# shows WHAT TEXT: `out` holds TEXT.
+shows() {
+  if [[ $out == *"$2"* ]]; then
+    pass "$1: shown"
+  else
+    fail "$1: shown" "$2" "$out"
+  fi
+}
+
+# Lines that wait in the terminal when `why` asks, and when it does not.
+check_typed_ahead() {
+  local why=/work/dist/why-installed
+
+  in_shell "$why why hello\ntouch /tmp/ran-ahead\n" '\n'
+  shows 'typed with the command' 'Typed before the question, so not used:
+  touch /tmp/ran-ahead'
+  same 'typed with the command: no note' '' "$(note_of hello)"
+  same 'typed with the command: not run' '' "$(compgen -G '/tmp/ran-*' || true)"
+
+  in_shell "$why why jq\n" 'for reading replies\ntouch /tmp/ran-second\ntouch /tmp/ran-third\n'
+  same 'three pasted lines: the first is saved' 'for reading replies' "$(note_of jq)"
+  shows 'three pasted lines' 'Only one line can be a note, so these were not used:
+  touch /tmp/ran-second
+  touch /tmp/ran-third'
+  same 'three pasted lines: the others are not run' '' "$(compgen -G '/tmp/ran-*' || true)"
+
+  in_shell "$why why jq\ntouch /tmp/ran-after\n"
+  shows 'a package with a note' 'note:    for reading replies'
+  same 'typed after a command that asks nothing: it runs' /tmp/ran-after \
+    "$(compgen -G '/tmp/ran-*' || true)"
 }
 
 note_of() {
@@ -785,7 +851,7 @@ note_of() {
 
 # asked_again WHAT KEYS REASON: types KEYS at the prompt and then Enter alone.
 asked_again() {
-  at_terminal "$2\n\n" '/work/dist/why-installed why hello'
+  at_terminal "$2\n" '/work/dist/why-installed why hello' '\n'
   same "$1: exit code" 0 "$status"
   if grep -qF -- "Not saved: $3" <<<"$out" && grep -qF -- "${prompt}" <<<"${out##*Not saved: }"; then
     pass "$1: says why and asks again"
@@ -897,6 +963,8 @@ $prompt" "$out"
     'a typed note can have 1,000 characters at most. Use --note for a longer one.'
   asked_again 'arrow keys' 'nedeed\033[D\033[D' 'keys such as the arrows cannot be used here.'
   asked_again 'text that is not UTF-8' 'caf\377' 'it is not readable text.'
+
+  check_typed_ahead
 
   at_terminal 'to greet people\n' "$program_why why hello"
   same 'a typed note: exit code' 0 "$status"
