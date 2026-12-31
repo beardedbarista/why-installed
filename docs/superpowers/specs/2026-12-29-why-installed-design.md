@@ -363,7 +363,10 @@ No note yet. Why did you install it? >
 It first saves what apt's logs and the hook's log say, as `import` does. It never
 reads bash history. Warnings go to standard error, and the answer follows. If what
 is new cannot be saved, as on a full disk or with a read-only database, that is a
-warning too, and the answer comes from what is stored. A database that cannot be
+warning too, and the answer comes from what is stored. With nothing new in apt's
+logs, it only reads them and the database, so that copies do not queue for the write
+lock and a read-only database gives no warning. A copy that does write waits up to
+15 seconds for another. A database that cannot be
 opened or read, or is another program's, is an error. `NAME:` with nothing after the
 colon, and `NAME:A:B`, are wrong usage.
 
@@ -455,9 +458,9 @@ unknown | apt install jq | folder unknown
 
 **Known limits**
 
-- Many copies at once, 40 or more, can get "database is locked". Nothing that is
-  stored is lost, but a `--note` can be refused with an error, and must then be given
-  again.
+- A copy that waits more than 15 seconds for another to finish writing gets
+  "database is locked". Nothing that is stored is lost, but a `--note` can be refused
+  with an error, and must then be given again.
 - Each time, it reads all of both logs, so it gets slower as they grow. With one year
   of them, `import` takes about 0.2 seconds at 300 apt runs a month, and under a
   second at 1,500.

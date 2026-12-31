@@ -381,6 +381,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error>;
 - [x] **Step 4: Run** `make check`. Expected: pass.
 - [x] **Step 5: Commit** `Answer why a package is installed`.
 
+**Follow-up, done:** `why` writes only what is new, installs that apt logged with an
+error are marked (database version 2), and a few messages are clearer.
+
 ---
 
 ### Task 9: `export`
