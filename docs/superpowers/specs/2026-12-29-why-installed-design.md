@@ -419,6 +419,7 @@ unknown | apt install jq | folder unknown
   `--note` has no such limit.
 - Half a line typed ahead without Enter comes first in the note. Lines that arrive
   later than the short wait go to the shell.
+- A line typed ahead after more than 100 Ctrl-D in a row becomes the note.
 - On a terminal that is not set to UTF-8 input, backspace can leave half a character.
   The note is then not saved, and the prompt says so.
 - An install that apt logged with an error still counts, because part of it may be
