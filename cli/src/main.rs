@@ -12,6 +12,7 @@ mod scratch;
 mod shell_history;
 mod store;
 mod system;
+mod terminal;
 mod why;
 
 use std::ffi::OsString;
@@ -52,7 +53,9 @@ fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect();
     let env = |name: &str| std::env::var_os(name);
     let mut input = io::stdin().lock();
+    let mut waiting = terminal::waiting_lines;
     let person = Person {
+        waiting: &mut waiting,
         at_terminal: input.is_terminal() && io::stdout().is_terminal(),
         input: &mut input,
     };
@@ -218,6 +221,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let env = |name: &str| (name == "HOME").then(|| OsString::from(home));
         let person = Person {
+            waiting: &mut |_| Vec::new(),
             input: &mut &b""[..],
             at_terminal: false,
         };

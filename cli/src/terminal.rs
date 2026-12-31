@@ -1,0 +1,118 @@
+//! Takes the lines that wait in the terminal, so that nothing typed ahead is
+//! read as an answer.
+
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Two flags of `open`, from Linux's `fcntl.h`, the same on x86-64 and arm64:
+/// the terminal does not become the controlling one, and a read that would wait
+/// fails instead.
+const O_NOCTTY: i32 = 0o400;
+const O_NONBLOCK: i32 = 0o4000;
+
+/// How much is read at most, and for how long, so that input that never stops
+/// does not hold the program.
+const MOST: usize = 1 << 20;
+const LONGEST: Duration = Duration::from_millis(500);
+
+/// What waits in the terminal, after `pause`: whole lines, since it hands over
+/// no half of one. Nothing if the terminal cannot be opened.
+#[must_use]
+pub fn waiting_lines(pause: Duration) -> Vec<u8> {
+    thread::sleep(pause);
+    // An opening of its own, so that not waiting holds for this one alone and
+    // not for standard input, which the shell goes on to use.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOCTTY)
+        .open("/dev/tty");
+    match opened {
+        Ok(mut terminal) => drain(&mut terminal),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// All that can be read until a read would wait or fails, or the input ends.
+fn drain(source: &mut dyn Read) -> Vec<u8> {
+    let start = Instant::now();
+    let mut waiting = Vec::new();
+    let mut buffer = [0; 4_096];
+    // A terminal reads as ended for each Ctrl-D that waits, and may have lines
+    // after it. Only two ends in a row are the end.
+    let mut ended = false;
+    while waiting.len() < MOST && start.elapsed() < LONGEST {
+        match source.read(&mut buffer) {
+            Ok(0) if ended => break,
+            Ok(0) => ended = true,
+            Ok(read) => {
+                ended = false;
+                waiting.extend(buffer.iter().take(read));
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    waiting
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind, Read};
+
+    use super::drain;
+
+    /// Gives one result for each read, and then would block.
+    struct Steps(Vec<io::Result<&'static [u8]>>);
+
+    impl Read for Steps {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.0.remove(0)?.read(buffer)
+        }
+    }
+
+    /// Input that never stops.
+    struct Endless(fn() -> io::Result<usize>);
+
+    impl Read for Endless {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            (self.0)()
+        }
+    }
+
+    #[test]
+    fn reads_until_it_would_block_or_ends() {
+        let mut steps = Steps(vec![
+            Ok(b"one\n"),
+            Err(ErrorKind::Interrupted.into()),
+            Ok(b"two\n"),
+        ]);
+        assert_eq!(drain(&mut steps), b"one\ntwo\n");
+
+        // Ctrl-D typed ahead reads as an end, with more after it.
+        let mut steps = Steps(vec![Ok(b"one\n"), Ok(b""), Ok(b"two\n"), Ok(b""), Ok(b"")]);
+        steps.0.push(Ok(b"never read"));
+        assert_eq!(drain(&mut steps), b"one\ntwo\n");
+
+        let mut steps = Steps(vec![
+            Ok(b"one\n"),
+            Err(ErrorKind::Other.into()),
+            Ok(b"two\n"),
+        ]);
+        assert_eq!(drain(&mut steps), b"one\n");
+    }
+
+    #[test]
+    fn stops_on_input_that_never_does() {
+        let full = drain(&mut Endless(|| Ok(4_096)));
+        assert_eq!(full.len(), 1 << 20);
+        // Nothing arrives, and it never says to wait: time runs out.
+        let none = drain(&mut Endless(|| Err(ErrorKind::Interrupted.into())));
+        assert_eq!(none, b"");
+    }
+}

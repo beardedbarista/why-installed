@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
+use std::time::Duration;
 
 use crate::Failure;
 use crate::clean::clean;
@@ -33,6 +34,8 @@ pub struct Person<'a> {
     pub input: &'a mut dyn BufRead,
     /// Whether input and output are both a terminal.
     pub at_terminal: bool,
+    /// Takes the lines that wait in the terminal, after the pause it is given.
+    pub waiting: &'a mut dyn FnMut(Duration) -> Vec<u8>,
 }
 
 /// Whether two records of one run say the package was automatic. If apt chose
@@ -284,7 +287,11 @@ fn one(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8, Failure> {
-    let Person { input, at_terminal } = person;
+    let Person {
+        input,
+        at_terminal,
+        waiting,
+    } = person;
     let (name, arch) = match asked.split_once(':') {
         Some((name, arch)) => (name, Some(arch).filter(|&arch| arch != "all")),
         None => (asked, None),
@@ -332,25 +339,76 @@ fn one(
     }
 
     let mut code = u8::from(!answered);
-    if at_terminal
-        && known
-        && text.is_none()
-        && let Some(new) = ask(input, out)?
-    {
-        // The question may have waited for hours.
-        if !store.add_note(name, &new)? {
-            writeln!(
-                out,
-                "Another note was written in the meantime, so yours was not saved. \
-                 The one there now:"
-            )?;
-            if let Some(there) = store.note(name)? {
-                writeln!(out, "{}", note_line(&there))?;
-            }
+    if at_terminal && known && text.is_none() {
+        set_aside(waiting, Duration::ZERO, TYPED_BEFORE, out)?;
+        if let Some(new) = ask(input, waiting, out)? {
+            let saved = save_typed(store, name, &new, out);
+            // Whether or not that worked, the lines after the note are not left
+            // for the shell to run.
+            set_aside(waiting, PASTE, TYPED_AFTER, out)?;
+            saved?;
+            code = 0;
         }
-        code = 0;
     }
     Ok(code)
+}
+
+/// Saves a note that was typed, unless one was written while the question
+/// waited, which may have been for hours.
+fn save_typed(
+    store: &mut Store,
+    name: &str,
+    note: &str,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    if store.add_note(name, note)? {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Another note was written in the meantime, so yours was not saved. \
+         The one there now:"
+    )?;
+    if let Some(there) = store.note(name)? {
+        writeln!(out, "{}", note_line(&there))?;
+    }
+    Ok(())
+}
+
+const TYPED_BEFORE: &str = "Typed before the question, so not used:";
+const TYPED_AFTER: &str = "Only one line can be a note, so these were not used:";
+
+/// How long a pasted block may still take to arrive after its first line.
+const PASTE: Duration = Duration::from_millis(50);
+
+/// How many of the lines set aside are shown, and how much of each.
+const SHOWN_LINES: usize = 5;
+const SHOWN_CHARS: usize = 200;
+
+/// Takes the lines that wait in the terminal, so that none of them is read as a
+/// note or left for the shell, and shows them under `heading`.
+fn set_aside(
+    waiting: &mut dyn FnMut(Duration) -> Vec<u8>,
+    pause: Duration,
+    heading: &str,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let taken = waiting(pause);
+    let taken = String::from_utf8_lossy(&taken);
+    let mut lines = taken.split('\n').filter(|line| !line.is_empty()).peekable();
+    if lines.peek().is_none() {
+        return Ok(());
+    }
+    writeln!(out, "{heading}")?;
+    for line in lines.by_ref().take(SHOWN_LINES) {
+        let start: String = line.chars().take(SHOWN_CHARS).collect();
+        writeln!(out, "  {}", clean(&start))?;
+    }
+    let more = lines.count();
+    if more > 0 {
+        writeln!(out, "  and {more} more")?;
+    }
+    Ok(())
 }
 
 /// The most characters that a typed note can have. A terminal drops what goes
@@ -378,8 +436,14 @@ fn typed_note(line: &[u8]) -> Result<&str, &'static str> {
 }
 
 /// Asks for a note until a line can be saved as it was typed. `None` if nothing
-/// was typed, or input ended before the line did.
-fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Option<String>, Failure> {
+/// was typed, or input ended before the line did. The lines that wait after one
+/// that gives no note are set aside here, and after a note by the caller, once
+/// it is saved.
+fn ask(
+    input: &mut dyn BufRead,
+    waiting: &mut dyn FnMut(Duration) -> Vec<u8>,
+    out: &mut dyn Write,
+) -> Result<Option<String>, Failure> {
     loop {
         write!(out, "No note yet. Why did you install it? > ")?;
         out.flush()?;
@@ -393,11 +457,19 @@ fn ask(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Option<String>, F
         if line.pop_if(|&mut byte| byte == b'\n').is_none() {
             // So that the shell's prompt starts on a line of its own.
             writeln!(out)?;
+            set_aside(waiting, PASTE, TYPED_AFTER, out)?;
             return Ok(None);
         }
         match typed_note(&line) {
-            Ok(note) => return Ok((!note.is_empty()).then(|| note.to_string())),
-            Err(why) => writeln!(out, "Not saved: {why}")?,
+            Ok("") => {
+                set_aside(waiting, PASTE, TYPED_AFTER, out)?;
+                return Ok(None);
+            }
+            Ok(note) => return Ok(Some(note.to_string())),
+            Err(why) => {
+                writeln!(out, "Not saved: {why}")?;
+                set_aside(waiting, PASTE, TYPED_AFTER, out)?;
+            }
         }
     }
 }
@@ -440,6 +512,9 @@ fn diary(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+
+    use std::cell::RefCell;
+    use std::time::Duration;
 
     use super::{Answer, Dated, Person, counted, render, render_diary, run};
     use crate::import::{Paths, import_all};
@@ -739,6 +814,10 @@ End-Date: 2026-03-14  10:20:40
     struct Machine {
         scratch: Scratch,
         paths: Paths,
+        /// What waits in the terminal, one for each time it is looked at.
+        waiting: RefCell<Vec<&'static [u8]>>,
+        /// The pause before each look.
+        pauses: RefCell<Vec<Duration>>,
     }
 
     /// What a command gave.
@@ -760,7 +839,12 @@ End-Date: 2026-03-14  10:20:40
                 bash_history: scratch.write(".bash_history", "apt install jq\n"),
                 database: scratch.path().join("why.db"),
             };
-            Machine { scratch, paths }
+            Machine {
+                scratch,
+                paths,
+                waiting: RefCell::default(),
+                pauses: RefCell::default(),
+            }
         }
 
         /// `typed` is what is waiting on standard input, at a terminal or not.
@@ -775,6 +859,15 @@ End-Date: 2026-03-14  10:20:40
             let person = Person {
                 input: &mut input,
                 at_terminal,
+                waiting: &mut |pause| {
+                    self.pauses.borrow_mut().push(pause);
+                    let mut waiting = self.waiting.borrow_mut();
+                    if waiting.is_empty() {
+                        Vec::new()
+                    } else {
+                        waiting.remove(0).to_vec()
+                    }
+                },
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = match run(&self.paths, package, note, person, &mut out, &mut err) {
@@ -1083,6 +1176,121 @@ End-Date: 2026-03-14  10:20:40
             let ran = machine.ran(Some("terraform"), None, true, typed.as_bytes());
             assert_eq!(ran.code, 0);
             assert_eq!(machine.note("terraform").as_deref(), Some(note));
+        }
+    }
+
+    const BEFORE: &str = "Typed before the question, so not used:\n";
+    const AFTER: &str = "Only one line can be a note, so these were not used:\n";
+
+    impl Machine {
+        /// As [`Machine::ran`] at a terminal, where `waiting` is what each look
+        /// finds. Also gives the pauses before the looks.
+        fn ran_ahead(
+            &self,
+            package: &str,
+            typed: &[u8],
+            waiting: &[&'static [u8]],
+        ) -> (Ran, Vec<Duration>) {
+            *self.waiting.borrow_mut() = waiting.to_vec();
+            self.pauses.borrow_mut().clear();
+            let ran = self.ran(Some(package), None, true, typed);
+            (ran, self.pauses.take())
+        }
+    }
+
+    const NOW: Duration = Duration::ZERO;
+    const SOON: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn sets_aside_what_was_typed_before_the_question() {
+        let machine = Machine::new(LOG);
+        let (ran, pauses) = machine.ran_ahead("terraform", b"for the lab\n", &[b"clear\n\nls\n"]);
+        assert_eq!((ran.code, ran.err.as_str()), (0, ""));
+        let end = format!("now.\n{BEFORE}  clear\n  ls\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+        assert_eq!(pauses, [NOW, SOON]);
+        assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
+    }
+
+    #[test]
+    fn sets_aside_the_lines_after_an_answer() {
+        // A note, Enter alone and the end of input, with and without a text.
+        for (typed, end) in [
+            (&b"for the lab\n"[..], ""),
+            (b"\n", ""),
+            (b"", "\n"),
+            (b"half", "\n"),
+        ] {
+            let machine = Machine::new(LOG);
+            let (ran, pauses) = machine.ran_ahead("terraform", typed, &[b"", b"rm one\n"]);
+            assert_eq!(ran.code, 0, "{}", ran.err);
+            let end = format!("{PROMPT}{end}{AFTER}  rm one\n");
+            assert!(ran.out.ends_with(&end), "{}", ran.out);
+            assert_eq!(pauses, [NOW, SOON]);
+        }
+    }
+
+    #[test]
+    fn sets_aside_the_lines_after_a_refused_one_before_asking_again() {
+        let machine = Machine::new(LOG);
+        let (ran, pauses) = machine.ran_ahead(
+            "terraform",
+            b"caf\xff\nfor the lab\n",
+            &[b"", b"pasted\n", b"more\n"],
+        );
+        let end = format!(
+            "{PROMPT}Not saved: it is not readable text.\n{AFTER}  pasted\n\
+             {PROMPT}{AFTER}  more\n"
+        );
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+        assert_eq!(pauses, [NOW, SOON, SOON]);
+        assert_eq!(machine.note("terraform").as_deref(), Some("for the lab"));
+    }
+
+    #[test]
+    fn shows_the_lines_set_aside_when_the_note_is_not_saved() {
+        let machine = Machine::new(LOG);
+        refuse_writes(&machine, "notes");
+        let (ran, _) = machine.ran_ahead("terraform", b"for the lab\n", &[b"", b"rm one\n"]);
+        assert_eq!(ran.code, 2);
+        assert!(
+            ran.out.ends_with(&format!("{AFTER}  rm one\n")),
+            "{}",
+            ran.out
+        );
+    }
+
+    #[test]
+    fn shows_five_lines_cut_short_and_counts_the_rest() {
+        let machine = Machine::new(LOG);
+        let lines: &[u8] = "\u{1b}[2J\n\n2\n3\n4\n5\n6\n\n7\n".as_bytes();
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[lines]);
+        let end = format!("{BEFORE}  \\u{{1b}}[2J\n  2\n  3\n  4\n  5\n  and 2 more\n{PROMPT}");
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+
+        let long: &'static [u8] = format!("{}tail\n", "\u{e9}".repeat(200)).leak().as_bytes();
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[long]);
+        let end = format!("{BEFORE}  {}\n{PROMPT}", "\u{e9}".repeat(200));
+        assert!(ran.out.ends_with(&end), "{}", ran.out);
+
+        // Empty lines alone are not worth a word.
+        let (ran, _) = machine.ran_ahead("terraform", b"\n", &[b"\n\n", b"\n"]);
+        assert!(!ran.out.contains("not used"), "{}", ran.out);
+    }
+
+    #[test]
+    fn leaves_the_terminal_alone_when_it_asks_nothing() {
+        let machine = Machine::new(LOG);
+        machine.store().set_note("hello", "greetings").unwrap();
+        for (package, note, at_terminal) in [
+            (Some("hello"), None, true),
+            (Some("terraform"), Some("for the lab"), true),
+            (Some("terrafrom"), None, true),
+            (None, None, true),
+            (Some("libexample"), None, false),
+        ] {
+            machine.ran(package, note, at_terminal, b"typed\n");
+            assert_eq!(machine.pauses.take(), [], "{package:?} {note:?}");
         }
     }
 
@@ -1694,6 +1902,7 @@ End-Date: 2026-03-14  10:20:40
         let person = Person {
             input: &mut input,
             at_terminal: true,
+            waiting: &mut |_| Vec::new(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(
@@ -1724,6 +1933,7 @@ End-Date: 2026-03-14  10:20:40
             let person = Person {
                 input: &mut input,
                 at_terminal: true,
+                waiting: &mut |_| Vec::new(),
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(
