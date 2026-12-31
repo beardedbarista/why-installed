@@ -793,15 +793,20 @@ at_terminal() {
   out=$(tr -d '\r' <"$terminal")
 }
 
-# in_shell KEYS [ANSWER]: types KEYS, all at once, at an interactive shell at a
-# pseudo-terminal, and ANSWER once `why` asks. Then leaves the shell, and sets
-# `out`.
+# in_shell KEYS [ANSWER [AHEAD]]: types KEYS, all at once, at an interactive
+# shell at a pseudo-terminal, and ANSWER once `why` asks. AHEAD is typed before
+# that, once KEYS have made the shell print `ready-2`. Then leaves the shell, and
+# sets `out`.
 in_shell() {
   rm -f "$terminal" /tmp/ran-*
   (cd /tmp && HISTFILE=/dev/null timeout 30 script -qfc 'bash --norc --noprofile -i' /dev/null) \
     >"$terminal" < <(
     wait_for 'bash-'
     type_keys "$1"
+    if [[ -n ${3-} ]]; then
+      wait_for ready-2
+      type_keys "$3"
+    fi
     if [[ -n ${2-} ]]; then
       wait_for "$prompt"
       type_keys "$2"
@@ -840,6 +845,15 @@ check_typed_ahead() {
 '
   same 'pasted with the command: no note' '' "$(note_of hello)"
   same 'pasted with the command: not run' '' "$(compgen -G '/tmp/ran-*' || true)"
+
+  # Ctrl-D reads as an end of input, with a line after it.
+  # shellcheck disable=SC2016 # the shell at the pseudo-terminal expands it
+  in_shell 'echo ready-$((1 + 1)); sleep 2; '"$why why hello\n" '\n' \
+    '\004\004touch /tmp/ran-ctrl-d\n'
+  shows 'typed after two Ctrl-D' 'Typed before the question, so not used:
+  touch /tmp/ran-ctrl-d'
+  same 'typed after two Ctrl-D: no note' '' "$(note_of hello)"
+  same 'typed after two Ctrl-D: not run' '' "$(compgen -G '/tmp/ran-*' || true)"
 
   in_shell "$why why jq\n" 'for reading replies\ntouch /tmp/ran-second\ntouch /tmp/ran-third\n'
   same 'three pasted lines: the first is saved' 'for reading replies' "$(note_of jq)"

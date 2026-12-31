@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 const O_NOCTTY: i32 = 0o400;
 const O_NONBLOCK: i32 = 0o4000;
 
-/// How much is read at most, and for how long, so that input that never stops
-/// does not hold the program.
+/// How much is read at most, for how long, and through how many ends in a row,
+/// so that input that never stops does not hold the program.
 const MOST: usize = 1 << 20;
 const LONGEST: Duration = Duration::from_millis(500);
+const MOST_ENDS: usize = 100;
 
 /// What waits in the terminal, after `pause`: whole lines, since it hands over
 /// no half of one. Nothing if the terminal cannot be opened.
@@ -41,14 +42,14 @@ fn drain(source: &mut dyn Read) -> Vec<u8> {
     let mut waiting = Vec::new();
     let mut buffer = [0; 4_096];
     // A terminal reads as ended for each Ctrl-D that waits, and may have lines
-    // after it. Only two ends in a row are the end.
-    let mut ended = false;
+    // after it. Only many ends in a row are the end.
+    let mut ends = 0;
     while waiting.len() < MOST && start.elapsed() < LONGEST {
         match source.read(&mut buffer) {
-            Ok(0) if ended => break,
-            Ok(0) => ended = true,
+            Ok(0) if ends == MOST_ENDS => break,
+            Ok(0) => ends = ends.saturating_add(1),
             Ok(read) => {
-                ended = false;
+                ends = 0;
                 waiting.extend(buffer.iter().take(read));
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -95,7 +96,8 @@ mod tests {
         assert_eq!(drain(&mut steps), b"one\ntwo\n");
 
         // Ctrl-D typed ahead reads as an end, with more after it.
-        let mut steps = Steps(vec![Ok(b"one\n"), Ok(b""), Ok(b"two\n"), Ok(b""), Ok(b"")]);
+        let mut steps = Steps(vec![Ok(b"one\n"), Ok(b""), Ok(b"two\n")]);
+        steps.0.extend((0..=100).map(|_| Ok(&b""[..])));
         steps.0.push(Ok(b"never read"));
         assert_eq!(drain(&mut steps), b"one\ntwo\n");
 
@@ -105,6 +107,12 @@ mod tests {
             Ok(b"two\n"),
         ]);
         assert_eq!(drain(&mut steps), b"one\n");
+    }
+
+    #[test]
+    fn reads_past_two_ctrl_d_typed_ahead() {
+        let mut steps = Steps(vec![Ok(b""), Ok(b""), Ok(b"a line\n")]);
+        assert_eq!(drain(&mut steps), b"a line\n");
     }
 
     #[test]
