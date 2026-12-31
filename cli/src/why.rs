@@ -520,6 +520,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use std::cell::RefCell;
+    use std::sync::Barrier;
+    use std::thread;
     use std::time::Duration;
 
     use super::{Answer, Dated, Person, counted, render, render_diary, run};
@@ -926,6 +928,53 @@ End-Date: 2026-03-14  10:20:40
         );
         // Bash history is left to `import`.
         assert_eq!(machine.asked("jq").code, 1);
+    }
+
+    /// Runs `why terraform` in many copies at once, and gives what each said on
+    /// standard error.
+    fn at_once(paths: &Paths) -> Vec<String> {
+        const COPIES: usize = 60;
+        let ready = Barrier::new(COPIES);
+        let copy = || {
+            ready.wait();
+            let person = Person {
+                input: &mut &b""[..],
+                at_terminal: false,
+                waiting: &mut |_| Vec::new(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(paths, Some("terraform"), None, person, &mut out, &mut err);
+            assert_eq!(code.unwrap(), 0);
+            String::from_utf8(err).unwrap()
+        };
+        thread::scope(|scope| {
+            let copies: Vec<_> = (0..COPIES).map(|_| scope.spawn(copy)).collect();
+            copies
+                .into_iter()
+                .map(|copy| copy.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn copies_with_nothing_new_need_no_write_lock() {
+        let machine = Machine::new(LOG);
+        machine.asked("terraform");
+        // Held throughout, so that a copy that wants to write cannot.
+        let other = rusqlite::Connection::open(&machine.paths.database).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(at_once(&machine.paths), vec![String::new(); 60]);
+    }
+
+    #[test]
+    fn copies_with_something_new_save_each_row_once() {
+        let machine = Machine::new(LOG);
+        assert_eq!(at_once(&machine.paths), vec![String::new(); 60]);
+        let saved = machine.store().diary().unwrap();
+        let alone = Machine::new(LOG);
+        alone.asked("terraform");
+        assert_eq!(saved, alone.store().diary().unwrap());
+        assert_ne!(saved, []);
     }
 
     #[test]

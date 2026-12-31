@@ -1044,6 +1044,9 @@ $prompt" "$out"
   note:    to greet people" '' hello
 
   chmod 400 "$database"
+  check_why 'a read-only database with nothing new' 0 "$answer
+  note:    to greet people" '' hello
+  quietly sudo apt-get install -y tree
   check_unsaved 'a read-only database' "$answer
   note:    to greet people"
   run_why hello --note another

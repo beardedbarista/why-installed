@@ -7,8 +7,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior};
 
 use crate::error::{Cause, Error};
 
@@ -83,6 +83,30 @@ const SAVE_LOGGED: &str = "
         automatic = coalesce(automatic, excluded.automatic)
 ";
 
+/// Finds the row of an install from apt's log that [`SAVE_LOGGED`] would leave
+/// as it is: one with the same key that would gain no fact. It takes the same
+/// values, and only reads.
+const SAVED_ALREADY: &str = "
+    SELECT 1 FROM installs
+    WHERE source = 'apt_log'
+        AND package = ?1
+        AND (arch IS NULL) = (?2 IS NULL) AND ifnull(arch, '') = ifnull(?2, '')
+        AND (local_time IS NULL) = (?10 IS NULL)
+        AND ifnull(local_time, '') = ifnull(?10, '')
+        AND (command IS NULL) = (?5 IS NULL) AND ifnull(command, '') = ifnull(?5, '')
+        AND NOT (
+            version IS NULL AND ?3 IS NOT NULL
+            OR time IS NULL AND ?4 IS NOT NULL
+            OR utc_offset IS NULL AND ?11 IS NOT NULL
+            OR folder IS NULL AND ?6 IS NOT NULL
+            OR uid IS NULL AND ?7 IS NOT NULL
+            OR automatic IS NULL AND ?8 IS NOT NULL
+        )
+";
+
+/// How long to wait for another copy that is writing.
+const WAIT: Duration = Duration::from_secs(15);
+
 /// Saves an install from shell history, of which there is one per package: the
 /// latest. The saved row changes only if its time is unknown, or the new one is
 /// the same or later. So an earlier or undated command leaves a dated row whole,
@@ -122,6 +146,12 @@ impl Source {
             Source::AptLog => "apt_log",
             Source::ShellHistory => "shell_history",
         }
+    }
+}
+
+impl ToSql for Source {
+    fn to_sql(&self, assign: Assign) -> rusqlite::Result<()> {
+        self.name().to_sql(assign)
     }
 }
 
@@ -273,7 +303,8 @@ impl Store {
             .map_err(|cause| self.failed(cause))
     }
 
-    /// Saves installs, all or none of them, and returns how many are new.
+    /// Saves installs, all or none of them, and returns how many are new. With
+    /// nothing to add to apt's rows, it only reads.
     ///
     /// # Errors
     ///
@@ -426,7 +457,7 @@ const NOT_OURS: &str = "it is not a why-installed database";
 /// Opens the database and makes sure it has the tables.
 fn connect(path: &Path) -> Result<Connection, Cause> {
     let mut connection = Connection::open(path)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(WAIT)?;
     let mut found = version(&connection)?;
     if found == 0 {
         let transaction = write(&mut connection)?;
@@ -460,6 +491,11 @@ fn connect(path: &Path) -> Result<Connection, Cause> {
 
 fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<usize> {
     const COUNT: &str = "SELECT count(*) FROM installs";
+    // With nothing to write, many copies do not queue for the lock, and a
+    // database that cannot be written is no trouble.
+    if adds_nothing(connection, installs)? {
+        return Ok(0);
+    }
     let transaction = write(connection)?;
     let before: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
     // Preparing once, not for every row, keeps the write lock short. The
@@ -472,19 +508,7 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
                 Source::AptLog => &mut logged,
                 Source::ShellHistory => &mut typed,
             };
-            statement.execute(params![
-                install.package,
-                install.arch,
-                install.version,
-                install.time,
-                install.command,
-                install.folder,
-                install.uid,
-                install.automatic,
-                install.source.name(),
-                install.local_time,
-                install.utc_offset,
-            ])?;
+            statement.execute(values(install))?;
         }
     }
     let after: i64 = transaction.query_row(COUNT, [], |row| row.get(0))?;
@@ -492,6 +516,40 @@ fn save(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<u
     // Rows are only ever added here, so this cannot go below zero.
     usize::try_from(after.saturating_sub(before))
         .map_err(|cause| rusqlite::Error::ToSqlConversionFailure(cause.into()))
+}
+
+/// The values of an install, in the order that the statements number them.
+fn values(install: &Install) -> [&dyn ToSql; 11] {
+    [
+        &install.package,
+        &install.arch,
+        &install.version,
+        &install.time,
+        &install.command,
+        &install.folder,
+        &install.uid,
+        &install.automatic,
+        &install.source,
+        &install.local_time,
+        &install.utc_offset,
+    ]
+}
+
+/// Whether saving the installs would change no row. Only apt's rows can be told
+/// so: one from shell history is always written. A row of apt's only ever gains
+/// facts, so what adds nothing now still adds nothing later, and no write lock
+/// is needed to keep it so.
+fn adds_nothing(connection: &mut Connection, installs: &[Install]) -> rusqlite::Result<bool> {
+    // One transaction, so that the lock for reading is taken only once. It
+    // ends here, without ever asking for more.
+    let transaction = connection.transaction()?;
+    let mut saved = transaction.prepare(SAVED_ALREADY)?;
+    for install in installs {
+        if install.source != Source::AptLog || !saved.exists(values(install))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn install(row: &Row<'_>) -> rusqlite::Result<Install> {
@@ -1121,6 +1179,68 @@ mod tests {
             assert_eq!(store.save(&[logged()]).unwrap(), 1);
             assert!(start.elapsed() >= Duration::from_millis(150));
         });
+    }
+
+    /// The time the tool waits for another writer.
+    #[test]
+    fn waits_fifteen_seconds_for_a_lock() {
+        let scratch = Scratch::new();
+        let waits: i64 = scratch
+            .store()
+            .connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(waits, 15_000);
+    }
+
+    #[test]
+    fn saves_what_adds_nothing_without_the_write_lock() {
+        let scratch = Scratch::new();
+        let mut store = scratch.store();
+        let known = with_details(exact(4_600, -3_600), "/home/sam/web", 1000, false);
+        let unknown = bare("jq", Source::AptLog);
+        store.save(&[known.clone(), unknown.clone()]).unwrap();
+        let other = scratch.direct();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = Instant::now();
+        // The same, fewer facts, and other ones, which change nothing.
+        let elsewhere = with_details(exact(9_000, 0), "/tmp", 0, true);
+        for install in [known, unknown, logged(), elsewhere] {
+            assert_eq!(store.save(&[install]).unwrap(), 0);
+        }
+        assert_eq!(store.save(&[]).unwrap(), 0);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Each fact alone is enough for the row to be written.
+    #[test]
+    fn writes_a_row_that_would_gain_any_one_fact() {
+        let gains: [(&str, Change); 6] = [
+            ("version", |i| i.version = Some("2.0".to_string())),
+            ("time", |i| i.time = Some(1_000)),
+            ("offset", |i| i.utc_offset = Some(0)),
+            ("folder", |i| i.folder = Some("/home/sam/web".to_string())),
+            ("uid", |i| i.uid = Some(1000)),
+            ("automatic", |i| i.automatic = Some(false)),
+        ];
+        for (name, gain) in gains {
+            let scratch = Scratch::new();
+            let mut store = scratch.store();
+            let mut first = Install {
+                version: None,
+                time: None,
+                ..logged()
+            };
+            // An offset comes only with a time.
+            if name == "offset" {
+                first.time = Some(1_000);
+            }
+            store.save(std::slice::from_ref(&first)).unwrap();
+            let mut second = first;
+            gain(&mut second);
+            assert_eq!(store.save(std::slice::from_ref(&second)).unwrap(), 0);
+            assert_eq!(store.history("ripgrep").unwrap(), [second], "{name}");
+        }
     }
 
     #[test]
