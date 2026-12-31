@@ -396,7 +396,8 @@ colon, and `NAME:A:B`, are wrong usage.
 - Control characters in anything shown are written out, and so are the characters
   that reorder or break a line on screen, so that a log cannot send codes to the
   terminal or fake a line. Error messages do the same with the user's arguments and
-  the command that failed.
+  the command that failed, and with the paths of files and of the database, also in
+  warnings.
 
 **Without a row**
 
@@ -415,7 +416,8 @@ damaged log entries, which is given only when there is no row.
 - A note belongs to the name, without the architecture.
 - It asks for one only when there is none, the package has a row or is installed,
   and standard input and output are both a terminal. Pressing Enter, or ending the
-  input with Ctrl-D, saves nothing.
+  input with Ctrl-D, saves nothing. A typed note that cannot be saved is an error
+  that says the note was not saved.
 - A typed line that may not be what was meant is not saved. The prompt says why and
   asks again: one of more than 1,000 characters; one with a control character other
   than a tab, as from the arrow keys; and one that is not UTF-8, for which it says

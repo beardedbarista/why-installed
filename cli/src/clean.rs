@@ -1,5 +1,7 @@
 //! Makes text safe to show on a terminal.
 
+use std::path::Path;
+
 /// Whether the character reorders or breaks a line on screen, though it is not a
 /// control character.
 fn moves_text(c: char) -> bool {
@@ -27,6 +29,12 @@ pub fn clean(text: &str) -> String {
         }
     }
     clean
+}
+
+/// The path, made as safe to show as [`clean`] makes any text.
+#[must_use]
+pub fn clean_path(path: &Path) -> String {
+    clean(&path.display().to_string())
 }
 
 #[cfg(test)]

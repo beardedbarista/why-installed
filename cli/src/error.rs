@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::clean::clean;
+use crate::clean::{clean, clean_path};
 
 /// The error underneath an [`Error`].
 pub type Cause = Box<dyn std::error::Error + Send + Sync>;
@@ -24,10 +24,19 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Database { path, cause } => {
-                write!(f, "cannot use the database {}: {cause}", path.display())
-            }
-            Error::File { path, cause } => write!(f, "cannot use {}: {cause}", path.display()),
+            // A cause can repeat the path, so it is made safe too.
+            Error::Database { path, cause } => write!(
+                f,
+                "cannot use the database {}: {}",
+                clean_path(path),
+                clean(&cause.to_string())
+            ),
+            Error::File { path, cause } => write!(
+                f,
+                "cannot use {}: {}",
+                clean_path(path),
+                clean(&cause.to_string())
+            ),
             Error::Command { command, cause } => {
                 write!(f, "the command `{}` failed: {cause}", clean(command))
             }
@@ -76,6 +85,32 @@ mod tests {
                     cause: cause(),
                 },
                 format!("the command `{shown}` failed: see `why-installed help`"),
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    /// A folder's name can hold anything, and SQLite repeats it in its cause.
+    #[test]
+    fn writes_out_control_characters_of_a_path() {
+        let path = PathBuf::from("/home/\u{1b}[2J\n/why.db");
+        let cause = || "unable to open /home/\u{1b}[2J\n/why.db".into();
+        let shown = "/home/\\u{1b}[2J\\n/why.db";
+        for (error, message) in [
+            (
+                Error::Database {
+                    path: path.clone(),
+                    cause: cause(),
+                },
+                format!("cannot use the database {shown}: unable to open {shown}"),
+            ),
+            (
+                Error::File {
+                    path,
+                    cause: cause(),
+                },
+                format!("cannot use {shown}: unable to open {shown}"),
             ),
         ] {
             assert_eq!(error.to_string(), message);

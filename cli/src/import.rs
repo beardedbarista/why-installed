@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use hook::HookLine;
 
 use crate::apt_log::{self, Entry};
+use crate::clean::clean_path;
 use crate::error::Error;
 use crate::shell_history::{self, Typed};
 use crate::store::{Install, Source, Store};
@@ -382,7 +383,7 @@ pub fn import_all(
         Err(cause) => {
             report.warnings.push(format!(
                 "cannot read {}, so bash history was not read: {cause}",
-                paths.bash_history.display()
+                clean_path(&paths.bash_history)
             ));
             return Ok(report);
         }
@@ -507,7 +508,7 @@ fn apt_entries(folder: &Path, report: &mut Report) -> Vec<(usize, Entry)> {
     let unread = |why: String| {
         format!(
             "{why} in {}, so nothing was read from apt's logs",
-            folder.display()
+            clean_path(folder)
         )
     };
     let logs = match history_logs(folder) {
@@ -547,14 +548,14 @@ fn hook_lines(path: &Path, report: &mut Report) -> Vec<HookLine> {
         Err(cause) if cause.kind() == ErrorKind::NotFound => {
             report.warnings.push(format!(
                 "the hook is not installed (there is no {}), so folders will be unknown",
-                path.display()
+                clean_path(path)
             ));
             return Vec::new();
         }
         Err(cause) => {
             report.warnings.push(format!(
                 "cannot read {}, so folders will be unknown: {cause}",
-                path.display()
+                clean_path(path)
             ));
             return Vec::new();
         }
@@ -1839,6 +1840,31 @@ mod tests {
         scratch.write("bash_history", "");
         let store = Store::open(&paths.database).unwrap();
         (scratch, paths, store)
+    }
+
+    /// Warnings name the files that could not be read.
+    #[test]
+    fn warnings_write_out_control_characters_of_a_path() {
+        let (scratch, mut paths, mut store) = sources();
+        let odd = scratch.path().join("\u{1b}[2J\n");
+        // None of them is there, and then the log folder is there but empty.
+        paths.apt_logs = odd.join("apt");
+        paths.hook_log = odd.join("hook.log");
+        paths.bash_history = odd.join("history");
+        for round in 0..3 {
+            let report = import_all(&mut store, &paths, &names(&["jq"])).unwrap();
+            assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
+            for warning in &report.warnings {
+                assert!(warning.contains("\\u{1b}[2J\\n"), "{warning:?}");
+                assert!(!warning.contains(char::is_control), "{warning:?}");
+            }
+            if round == 0 {
+                fs::create_dir_all(&paths.apt_logs).unwrap();
+            } else {
+                // A folder cannot be read as a file.
+                fs::create_dir_all(&paths.hook_log).unwrap();
+            }
+        }
     }
 
     fn gzip(scratch: &Scratch, name: &str, content: &str) {

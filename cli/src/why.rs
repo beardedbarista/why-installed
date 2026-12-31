@@ -385,7 +385,11 @@ fn save_typed(
     note: &str,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    if store.add_note(name, note)? {
+    let added = store.add_note(name, note).map_err(|error| Error::Usage {
+        command: "why-installed why".to_string(),
+        cause: format!("the note was not saved: {error}").into(),
+    })?;
+    if added {
         return Ok(());
     }
     writeln!(
@@ -1150,6 +1154,17 @@ End-Date: 2026-03-14  10:20:40
         refuse_writes(&machine, "notes");
         let ran = machine.ran(Some("terraform"), Some("for the lab"), false, b"");
         assert_eq!((ran.code, ran.out.as_str()), (2, ""));
+        assert!(ran.err.contains("disk is full"), "{}", ran.err);
+    }
+
+    #[test]
+    fn says_that_a_typed_note_was_not_saved() {
+        let machine = Machine::new(LOG);
+        refuse_writes(&machine, "notes");
+        let ran = machine.ran(Some("terraform"), None, true, b"for the lab\n");
+        assert_eq!(ran.code, 2);
+        assert!(ran.out.ends_with(PROMPT), "{}", ran.out);
+        assert!(ran.err.contains("the note was not saved: "), "{}", ran.err);
         assert!(ran.err.contains("disk is full"), "{}", ran.err);
     }
 
