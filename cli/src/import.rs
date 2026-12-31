@@ -528,7 +528,9 @@ fn apt_entries(folder: &Path, report: &mut Report) -> Vec<(usize, Entry)> {
             Ok(text) => {
                 let parsed = apt_log::parse(&text);
                 report.skipped = report.skipped.saturating_add(parsed.skipped);
-                entries.extend(parsed.entries.into_iter().map(|entry| (number, entry)));
+                // A damaged one has no package, so it gives no row.
+                let all = parsed.entries.into_iter().chain(parsed.damaged);
+                entries.extend(all.map(|entry| (number, entry)));
             }
             Err(error) => report.warnings.push(error.to_string()),
         }
@@ -1665,6 +1667,71 @@ mod tests {
         }
     }
 
+    /// What can be left of an entry of 10:00:00: apt stopped while writing it,
+    /// or the file damaged.
+    const DAMAGED: [&str; 4] = [
+        "\nStart-Date: 2026-03-14  10:00:00\nCommandline: apt ins",
+        "\nStart-Date: 2026-03-14  10:00:00\nCommandline: apt install jq\n\
+         Requested-By: sam (1000)\n",
+        "\nStart-Date: 2026-03-14  10:00:00\nCommandline: apt install jq\n\
+         Requested-By: sam (1000)\nInstall: jq:amd64 (1.0\n",
+        "\nStart-Date: 2026-03-14  10:00:00\nCommandline: apt install jq\n\
+         Commandline: apt install jq\nInstall: jq:amd64 (1.0-1)\n",
+    ];
+
+    /// A run left a damaged entry at the start of a log. The log was then
+    /// changed between another run's hook and its entry.
+    #[test]
+    fn a_damaged_entry_keeps_its_line_from_a_run_at_its_place() {
+        for damaged in DAMAGED {
+            let (scratch, paths, mut store) = sources();
+            let mut machine = Machine::new();
+            machine.hook(&store, "10:00:00", "apt install jq", "/home/sam/web");
+            machine.logs[0].push_str(damaged);
+            machine.hook(&store, "10:05:00", "apt install jq", "/home/sam/api");
+            machine.rotate();
+            machine.entry("10:05:00", "apt install jq", "jq");
+            assert_eq!(
+                machine.import(&scratch, &paths, &mut store),
+                found(&[("jq", None)]),
+                "{damaged:?}"
+            );
+            // Once, as before, and there is no row for it.
+            assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (0, 1, 0));
+        }
+    }
+
+    /// Rule 2b. Without the damaged entry the line could be no other's.
+    #[test]
+    fn a_damaged_entry_puts_one_at_the_same_byte_of_another_log_in_doubt() {
+        for (damaged, its_folder) in [(DAMAGED[2], None), ("", WEB)] {
+            let (scratch, paths, mut store) = sources();
+            let mut machine = Machine::new();
+            machine.entry("09:00:00", "apt install jq", "first");
+            machine.logs[0].push_str(damaged);
+            machine.rotate();
+            machine.entry("10:30:00", "apt install jq", "other");
+            machine.run(&store, "11:00:00", "apt install jq", "/home/sam/web", "jq");
+            let rows = machine.import(&scratch, &paths, &mut store);
+            assert_eq!(rows[1], found(&[("jq", its_folder)])[0], "{damaged:?}");
+        }
+    }
+
+    /// Rule 2c.
+    #[test]
+    fn a_damaged_first_entry_of_a_newer_log_puts_its_second_in_doubt() {
+        for (damaged, its_folder) in [(DAMAGED[1], None), ("", WEB)] {
+            let (scratch, paths, mut store) = sources();
+            let mut machine = Machine::new();
+            machine.entry("09:00:00", "apt install jq", "first");
+            machine.run(&store, "10:00:00", "apt install jq", "/home/sam/web", "jq");
+            machine.rotate();
+            machine.logs[1].push_str(damaged);
+            let rows = machine.import(&scratch, &paths, &mut store);
+            assert_eq!(rows[1], found(&[("jq", its_folder)])[0], "{damaged:?}");
+        }
+    }
+
     #[test]
     fn gives_a_stopped_runs_line_to_no_run_whose_own_lacks_a_fact() {
         for lacking in ["", "\t0\t"] {
@@ -2168,7 +2235,7 @@ mod tests {
         use hook::HookLine;
 
         use super::super::{Clocks, Matched, Paths, Timed, match_folders, refresh};
-        use crate::apt_log::Entry;
+        use crate::apt_log::{self, Entry};
         use crate::random::Random;
         use crate::scratch::Scratch;
         use crate::store::Store;
@@ -2190,6 +2257,8 @@ mod tests {
             no_position: usize,
             /// The zone or summer time changes.
             zone: usize,
+            /// Apt stops while writing its entry, after the line with its start.
+            cut: usize,
         }
 
         struct Ran {
@@ -2200,6 +2269,8 @@ mod tests {
             /// The run of this computer's hook that it was, which installed a
             /// package. `None` for another program.
             run: Option<usize>,
+            /// How much of the entry was written, if not all of it.
+            cut: Option<usize>,
         }
 
         #[derive(Default)]
@@ -2251,6 +2322,9 @@ mod tests {
                 date(ran.wall)
             )
             .unwrap();
+            if let Some(length) = ran.cut {
+                text.truncate(length);
+            }
             text
         }
 
@@ -2302,6 +2376,8 @@ mod tests {
             offset: i32,
             /// The size of the newest log.
             position: u64,
+            /// Where to cut the next entry.
+            cut: Option<usize>,
         }
 
         impl Computer {
@@ -2325,13 +2401,22 @@ mod tests {
 
             /// Apt adds an entry.
             fn add(&mut self, command: Option<&'static str>, run: Option<usize>) {
-                let ran = Ran {
+                let mut ran = Ran {
                     log: self.world.logs,
                     position: self.position,
                     wall: self.utc().saturating_add(i64::from(self.offset)),
                     command,
                     run,
+                    cut: None,
                 };
+                if let Some(at) = self.cut.take() {
+                    // Anywhere from the end of the start line to the last package.
+                    let text = entry_text(&ran);
+                    let from = text.match_indices('\n').nth(1).unwrap().0;
+                    let to = text.find("(1.0-1)").unwrap();
+                    let after = at.checked_rem(to.saturating_sub(from)).unwrap();
+                    ran.cut = Some(from.saturating_add(after));
+                }
                 let length = u64::try_from(entry_text(&ran).len()).unwrap();
                 self.position = self.position.saturating_add(length);
                 self.world.entries.push(ran);
@@ -2364,6 +2449,7 @@ mod tests {
                 step: 0,
                 offset: pick(random, &[0, 0, -34_200, 20_700]),
                 position: 0,
+                cut: None,
             };
             let slow = usize::from(!chance(random, 60));
             for run in 0..random.below(6).saturating_add(2) {
@@ -2395,11 +2481,28 @@ mod tests {
                 if chance(random, chances.new_log_in_a_run) {
                     computer.new_log();
                 }
+                if chance(random, chances.cut) {
+                    computer.cut = Some(random.below(1_000));
+                }
                 computer.add(Some(command), Some(run));
                 look(&computer.world);
                 computer.pass(random, &[10, 50, 200]);
             }
             computer.world
+        }
+
+        /// The entry as the parser reads what apt wrote of it, at its place in the
+        /// log.
+        fn read(ran: &Ran) -> Entry {
+            let parsed = apt_log::parse(entry_text(ran).as_bytes());
+            let mut entry = parsed
+                .entries
+                .into_iter()
+                .chain(parsed.damaged)
+                .next()
+                .unwrap();
+            entry.position = Some(ran.position);
+            entry
         }
 
         fn matched(world: &World) -> Vec<Matched> {
@@ -2412,13 +2515,7 @@ mod tests {
                         wall: Some(ran.wall),
                         local: Some(ran.wall),
                     },
-                    entry: Entry {
-                        start_local: String::new(),
-                        command: ran.command.map(str::to_string),
-                        uid: Some(1000),
-                        position: Some(ran.position),
-                        installed: Vec::new(),
-                    },
+                    entry: read(ran),
                 })
                 .collect();
             match_folders(&entries, &world.lines)
@@ -2456,7 +2553,7 @@ mod tests {
                 for (number, ran) in world.entries.iter().enumerate() {
                     count.installs = count
                         .installs
-                        .saturating_add(usize::from(ran.run.is_some()));
+                        .saturating_add(usize::from(ran.run.is_some() && ran.cut.is_none()));
                     if let Some(folder) = saved.get(&number) {
                         let wrong = is_wrong(ran, folder);
                         count.saved_wrong = count.saved_wrong.saturating_add(usize::from(wrong));
@@ -2591,6 +2688,25 @@ mod tests {
             ]);
         }
 
+        #[test]
+        fn cut_entries_never_give_a_wrong_folder() {
+            let cut = Chances {
+                cut: 30,
+                ..normal()
+            };
+            never_wrong(&[
+                ("cut entries", cut, 50),
+                (
+                    "cut entries, and a new log during a run",
+                    Chances {
+                        new_log_in_a_run: 20,
+                        ..cut
+                    },
+                    40,
+                ),
+            ]);
+        }
+
         /// The same histories as files, which apt would write, through the
         /// parser, the import and the database.
         #[test]
@@ -2598,6 +2714,7 @@ mod tests {
             let chances = Chances {
                 new_log: 30,
                 other_programs: 30,
+                cut: 20,
                 ..stopped()
             };
             let mut random = Random(SEED);
@@ -2618,7 +2735,8 @@ mod tests {
                     let fresh = scratch.path().join(format!("fresh-{look}.db"));
                     let mut fresh = Store::open(&fresh).unwrap();
                     for store in [&mut kept, &mut fresh] {
-                        assert_eq!(refresh(store, &paths).unwrap().skipped, 0);
+                        let cut = world.entries.iter().filter(|ran| ran.cut.is_some());
+                        assert_eq!(refresh(store, &paths).unwrap().skipped, cut.count());
                         for row in store.diary().unwrap() {
                             let right = row.package.replace('p', "/run/");
                             assert!(
@@ -2628,8 +2746,13 @@ mod tests {
                         }
                     }
                 });
-                installs = installs
-                    .saturating_add(world.entries.iter().filter(|r| r.run.is_some()).count());
+                installs = installs.saturating_add(
+                    world
+                        .entries
+                        .iter()
+                        .filter(|r| r.run.is_some() && r.cut.is_none())
+                        .count(),
+                );
                 let rows = kept.diary().unwrap();
                 found =
                     found.saturating_add(rows.iter().filter(|row| row.folder.is_some()).count());

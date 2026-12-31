@@ -83,6 +83,9 @@ pub struct Parsed {
     pub entries: Vec<Entry>,
     /// How many entries were damaged and left out.
     pub skipped: usize,
+    /// Those of them whose start could be read, with that and their place and no
+    /// other fact. The matching needs to know that they are there.
+    pub damaged: Vec<Entry>,
 }
 
 /// An entry that cannot be trusted.
@@ -94,11 +97,14 @@ pub fn parse(text: &[u8]) -> Parsed {
     let mut parsed = Parsed {
         entries: Vec::new(),
         skipped: 0,
+        damaged: Vec::new(),
     };
     for block in blocks(text) {
-        match entry(&block) {
-            Ok(entry) => parsed.entries.push(entry),
-            Err(Damaged) => parsed.skipped = parsed.skipped.saturating_add(1),
+        if let Ok(entry) = entry(&block) {
+            parsed.entries.push(entry);
+        } else {
+            parsed.skipped = parsed.skipped.saturating_add(1);
+            parsed.damaged.extend(standing(&block));
         }
     }
     parsed
@@ -142,6 +148,24 @@ fn blocks(text: &[u8]) -> Vec<Block<'_>> {
     blocks
 }
 
+/// What a damaged entry still says for sure: when it started and where it
+/// stands. `None` if its first line does not give a start.
+fn standing(block: &Block) -> Option<Entry> {
+    let first = block.lines.first()?.strip_prefix("Start-Date: ")?;
+    Some(Entry {
+        start_local: start(first)?,
+        command: None,
+        uid: None,
+        position: place(block),
+        installed: Vec::new(),
+    })
+}
+
+/// The position of the entry in a block.
+fn place(block: &Block) -> Option<u64> {
+    block.before.and_then(|before| u64::try_from(before).ok())
+}
+
 /// Reads the lines of one entry.
 fn entry(block: &Block) -> Result<Entry, Damaged> {
     let mut fields: Vec<(&str, &str)> = Vec::new();
@@ -178,7 +202,7 @@ fn entry(block: &Block) -> Result<Entry, Damaged> {
         uid: value("Requested-By").and_then(uid),
         // Stray text before an entry is a block of its own, so an entry's first
         // line is its `Start-Date`.
-        position: block.before.and_then(|before| u64::try_from(before).ok()),
+        position: place(block),
         installed,
     })
 }
@@ -520,6 +544,50 @@ End-Date: 2026-03-14  10:20:43
         assert_eq!(parsed.entries[0].installed.len(), 500);
         let second = u64::try_from(log.len() - ENTRY.len() - 1).unwrap();
         assert_eq!(parsed.entries[1].position, Some(second));
+    }
+
+    /// It stood there, so the matching has to know. Nothing else in it can be
+    /// trusted.
+    #[test]
+    fn keeps_the_place_and_start_of_a_damaged_entry() {
+        let date = "Start-Date: 2026-03-14  10:20:30";
+        for rest in [
+            "",
+            "\n",
+            "\nCommandline: apt ins",
+            "\nCommandline: apt install a\nInstall: a:amd64 (1\n",
+            "\nCommandline: a\nCommandline: a\nInstall: a:amd64 (1)\n",
+            "\nInstall: a:amd64 (1)\nInstall: a:amd64 (1)\n",
+        ] {
+            let parsed = parse(format!("\n{date}{rest}").as_bytes());
+            assert_eq!((parsed.entries.len(), parsed.skipped), (0, 1), "{rest:?}");
+            assert_eq!(
+                parsed.damaged,
+                [Entry {
+                    start_local: "2026-03-14 10:20:30".to_string(),
+                    command: None,
+                    uid: None,
+                    position: Some(0),
+                    installed: Vec::new(),
+                }],
+                "{rest:?}"
+            );
+            assert_eq!(parsed.damaged[0].position, Some(0), "{rest:?}");
+        }
+        // Without a start that can be read, there is nothing to keep.
+        for unreadable in [
+            "Start-Date: 2026-03-14  10:2",
+            "Start-Date:",
+            "Start-Date: never",
+            "Commandline: apt install a",
+        ] {
+            let parsed = parse(format!("\n{unreadable}\n").as_bytes());
+            assert_eq!(
+                (parsed.damaged.len(), parsed.skipped),
+                (0, 1),
+                "{unreadable}"
+            );
+        }
     }
 
     #[test]
