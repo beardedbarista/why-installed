@@ -1,7 +1,7 @@
 //! The program apt runs before it installs. It must always exit 0.
 //!
 //! It appends one line to the log, or nothing if a fact in it is missing. Only
-//! the offset from UTC may be left empty. It reports no failure: nothing it
+//! the offset from UTC and the size of apt's log may be left empty. It reports no failure: nothing it
 //! could do about one is worth disturbing apt.
 
 use std::ffi::OsStr;
@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,9 @@ mod process;
 
 /// Created by `scripts/hook.sh`, never by the hook.
 const LOG: &str = "/var/log/why-installed/hook.log";
+
+/// Apt's log, which gets the entry for this run after the hook has ended.
+const APT_LOG: &str = "/var/log/apt/history.log";
 
 /// Says which time zone apt is in.
 const DATE: &str = "/usr/bin/date";
@@ -45,6 +49,8 @@ fn record() -> Option<()> {
     if apt.command.is_empty() {
         return None;
     }
+    // Before the clock is read, and before `date`, which can take a while.
+    let position = file_size(Path::new(APT_LOG));
     let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let line = HookLine {
         time: i64::try_from(since_1970.as_secs()).ok()?,
@@ -54,6 +60,7 @@ fn record() -> Option<()> {
             std::env::var_os("TZDIR").as_deref(),
         ),
         uid: user_id(std::env::var_os("SUDO_UID").as_deref())?,
+        position,
         folder: process::folder_name(apt.folder),
         command: apt.command,
     }
@@ -68,6 +75,15 @@ fn record() -> Option<()> {
     // different command, so take it out rather than finish it.
     cut_back(&mut log, written);
     None
+}
+
+/// The size of the file at `path` in bytes, 0 if there is none. `None` if it
+/// cannot be told, or if it is not a regular file. Its contents are not read.
+fn file_size(path: &Path) -> Option<u64> {
+    match fs::metadata(path) {
+        Ok(found) => found.is_file().then_some(found.len()),
+        Err(error) => (error.kind() == ErrorKind::NotFound).then_some(0),
+    }
 }
 
 /// `date +%z`, with nothing in its environment but what says which zone apt is
@@ -188,7 +204,9 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{DATE, cut_back, date_command, output_within, parse_offset, user_id, utc_offset};
+    use super::{
+        DATE, cut_back, date_command, file_size, output_within, parse_offset, user_id, utc_offset,
+    };
 
     /// A log holding one old line, and a handle on it that appends.
     fn log(name: &str) -> (PathBuf, File) {
@@ -361,6 +379,39 @@ mod tests {
             assert_eq!(printed.as_deref(), Some(expected), "{script}");
             assert!(took < Duration::from_secs(5), "{script}: {took:?}");
         }
+    }
+
+    #[test]
+    fn measures_a_log() {
+        let (path, _log) = log("measured");
+        assert_eq!(file_size(&path), Some(4));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(file_size(&path), Some(0));
+        // Larger than 32 bits can count, and no disk space for it.
+        let large = 5 * 1024 * 1024 * 1024;
+        File::create(&path).unwrap().set_len(large).unwrap();
+        assert_eq!(file_size(&path), Some(large));
+        std::fs::remove_file(&path).unwrap();
+        // Apt has not made its log yet.
+        assert_eq!(file_size(&path), Some(0));
+    }
+
+    #[test]
+    fn has_no_size_for_what_cannot_be_measured() {
+        let (file, _log) = log("in-the-way");
+        // A path through a file, a folder, a device and a link to itself.
+        let around = std::env::temp_dir().join(format!("hook-loop-{}", std::process::id()));
+        std::os::unix::fs::symlink(&around, &around).unwrap();
+        for path in [
+            file.join("history.log"),
+            std::env::temp_dir(),
+            PathBuf::from("/dev/null"),
+            around.clone(),
+        ] {
+            assert_eq!(file_size(&path), None, "{}", path.display());
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(around).unwrap();
     }
 
     #[test]

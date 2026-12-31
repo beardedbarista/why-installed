@@ -1844,6 +1844,8 @@ End-Date: 2026-03-14  10:20:40
                         time: wall - 1,
                         offset: Some(0),
                         uid,
+                        // Where apt's entry below starts.
+                        position: u64::try_from(apt.len()).ok(),
                         folder: folder.as_bytes().to_vec(),
                         command: command.as_bytes().to_vec(),
                     };
@@ -1876,8 +1878,8 @@ End-Date: 2026-03-14  10:20:40
                     });
                 }
                 apt.extend([format!(
-                    "Start-Date: {}\nCommandline: {command}\nRequested-By: x ({uid})\n\
-                     Install: {}\nEnd-Date: {}\n\n",
+                    "\nStart-Date: {}\nCommandline: {command}\nRequested-By: x ({uid})\n\
+                     Install: {}\nEnd-Date: {}\n",
                     start.replacen(' ', "  ", 1),
                     list.join(", "),
                     start.replacen(' ', "  ", 1),

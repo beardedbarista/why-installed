@@ -3,11 +3,7 @@
 use std::fmt;
 
 /// The first field of every line this code writes.
-const VERSION: &[u8] = b"2";
-
-/// The first field of the lines of older hooks, which lack the offset. They are
-/// still read.
-const VERSION_1: &[u8] = b"1";
+const VERSION: &[u8] = b"3";
 
 /// The furthest from UTC an offset is taken to be, in seconds: a day.
 pub const MAX_OFFSET: i32 = 86_400;
@@ -19,6 +15,9 @@ pub struct HookLine {
     /// Seconds ahead of UTC that local time was, if that is known.
     pub offset: Option<i32>,
     pub uid: u32,
+    /// The size of apt's history log in bytes when the hook ran, which is where
+    /// apt's entry will start, if it is known.
+    pub position: Option<u64>,
     pub folder: Vec<u8>,
     pub command: Vec<u8>,
 }
@@ -37,7 +36,7 @@ impl fmt::Display for DecodeError {
         f.write_str(match self {
             DecodeError::UnknownVersion => "unknown log line version",
             DecodeError::MissingField => "log line has too few fields",
-            DecodeError::BadNumber => "log line has a bad time, offset or user ID",
+            DecodeError::BadNumber => "log line has a bad time, offset, user ID or position",
             DecodeError::BadEscape => "log line is badly escaped",
         })
     }
@@ -52,7 +51,10 @@ impl HookLine {
         let mut line = VERSION.to_vec();
         let offset = self.offset.map(|offset| offset.to_string());
         let offset = offset.as_deref().unwrap_or_default();
-        line.extend_from_slice(format!("\t{}\t{offset}\t{}\t", self.time, self.uid).as_bytes());
+        let position = self.position.map(|position| position.to_string());
+        let position = position.as_deref().unwrap_or_default();
+        let numbers = format!("\t{}\t{offset}\t{}\t{position}\t", self.time, self.uid);
+        line.extend_from_slice(numbers.as_bytes());
         escape(&self.folder, &mut line);
         line.push(b'\t');
         escape(&self.command, &mut line);
@@ -64,28 +66,26 @@ impl HookLine {
     ///
     /// # Errors
     ///
-    /// Returns a [`DecodeError`] if the line is not one that version 1 or 2
-    /// allows.
+    /// Returns a [`DecodeError`] if the line is not one that version 3
+    /// allows. Those of older hooks are not.
     pub fn decode(line: &[u8]) -> Result<HookLine, DecodeError> {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let mut fields = line.split(|&byte| byte == b'\t');
         // The version comes first: a later format may differ in everything else.
-        let version = fields.next();
-        if version != Some(VERSION) && version != Some(VERSION_1) {
+        if fields.next() != Some(VERSION) {
             return Err(DecodeError::UnknownVersion);
         }
         if line.contains(&b'\n') {
             return Err(DecodeError::BadEscape);
         }
-        let time = fields.next().ok_or(DecodeError::MissingField)?;
-        let written = if version == Some(VERSION) {
-            Some(fields.next().ok_or(DecodeError::MissingField)?)
-        } else {
-            None
-        };
-        let (Some(uid), Some(folder), Some(command)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(time), Some(written), Some(uid), Some(position), Some(folder), Some(command)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return Err(DecodeError::MissingField);
         };
         // Tabs inside a field are always escaped, so there is no further field.
@@ -96,18 +96,21 @@ impl HookLine {
             time: number(time)?,
             offset: offset(written)?,
             uid: number(uid)?,
+            position: Some(position)
+                .filter(|field| !field.is_empty())
+                .map(number)
+                .transpose()?,
             folder: unescape(folder)?,
             command: unescape(command)?,
         })
     }
 }
 
-/// Reads the offset field. It is empty if the hook did not know the offset, and
-/// version 1 has none.
-fn offset(field: Option<&[u8]>) -> Result<Option<i32>, DecodeError> {
-    let Some(field) = field.filter(|field| !field.is_empty()) else {
+/// Reads the offset field. It is empty if the hook did not know the offset.
+fn offset(field: &[u8]) -> Result<Option<i32>, DecodeError> {
+    if field.is_empty() {
         return Ok(None);
-    };
+    }
     let offset: i32 = number(field)?;
     if offset.unsigned_abs() > MAX_OFFSET.unsigned_abs() {
         return Err(DecodeError::BadNumber);
@@ -177,6 +180,7 @@ mod tests {
             time: 1_773_498_030,
             offset: Some(-14_400),
             uid: 1000,
+            position: Some(5_120),
             folder: folder.to_vec(),
             command: command.to_vec(),
         }
@@ -187,7 +191,7 @@ mod tests {
         let encoded = line(b"/home/sam/my project", b"apt install hello").encode();
         assert_eq!(
             encoded,
-            b"2\t1773498030\t-14400\t1000\t/home/sam/my project\tapt install hello\n"
+            b"3\t1773498030\t-14400\t1000\t5120\t/home/sam/my project\tapt install hello\n"
         );
     }
 
@@ -198,13 +202,13 @@ mod tests {
             b"apt install \\n \\x41 hello",
         );
         let encoded = original.encode();
-        // One newline splits the line in two, and five tabs split it in six.
+        // One newline splits the line in two, and six tabs split it in seven.
         assert_eq!(encoded.split(|&byte| byte == b'\n').count(), 2);
-        assert_eq!(encoded.split(|&byte| byte == b'\t').count(), 6);
+        assert_eq!(encoded.split(|&byte| byte == b'\t').count(), 7);
         // Only the byte that is not UTF-8 is written in hexadecimal.
         assert_eq!(
             encoded,
-            b"2\t1773498030\t-14400\t1000\t/home/sam/a\\tb\\nc\\\\d\\xffe/caf\xc3\xa9\t\
+            b"3\t1773498030\t-14400\t1000\t5120\t/home/sam/a\\tb\\nc\\\\d\\xffe/caf\xc3\xa9\t\
               apt install \\\\n \\\\x41 hello\n"
         );
         assert_eq!(HookLine::decode(&encoded), Ok(original));
@@ -216,14 +220,24 @@ mod tests {
     }
 
     #[test]
-    fn still_reads_version_1() {
-        assert_eq!(
-            HookLine::decode(b"1\t1773498030\t1000\t/home/sam/web\tapt install hello\n"),
-            Ok(HookLine {
-                offset: None,
+    fn reads_each_position() {
+        for (position, written) in [
+            (None, ""),
+            (Some(0), "0"),
+            (Some(4_294_967_296), "4294967296"),
+            (Some(u64::MAX), "18446744073709551615"),
+        ] {
+            let original = HookLine {
+                position,
                 ..line(b"/home/sam/web", b"apt install hello")
-            })
-        );
+            };
+            let encoded = original.encode();
+            let expected = format!(
+                "3\t1773498030\t-14400\t1000\t{written}\t/home/sam/web\tapt install hello\n"
+            );
+            assert_eq!(encoded, expected.as_bytes(), "{position:?}");
+            assert_eq!(HookLine::decode(&encoded), Ok(original), "{position:?}");
+        }
     }
 
     #[test]
@@ -241,27 +255,34 @@ mod tests {
             };
             let encoded = original.encode();
             let expected =
-                format!("2\t1773498030\t{written}\t1000\t/home/sam/web\tapt install hello\n");
+                format!("3\t1773498030\t{written}\t1000\t5120\t/home/sam/web\tapt install hello\n");
             assert_eq!(encoded, expected.as_bytes(), "{offset:?}");
             assert_eq!(HookLine::decode(&encoded), Ok(original), "{offset:?}");
         }
     }
 
     #[test]
-    fn rejects_bad_version_2_lines() {
+    fn rejects_bad_numbers() {
         use DecodeError::{BadEscape, BadNumber, MissingField};
 
         let cases: &[(&[u8], DecodeError)] = &[
-            (b"2\t1\t0\t2\t/a\n", MissingField),
-            (b"2\t1\t0\t2\t/a\tb\tc\n", BadEscape),
-            (b"2\t\t0\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t86401\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t-86401\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t+0\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t-0\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t0100\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\t0.5\t2\t/a\tb\n", BadNumber),
-            (b"2\t1\tx\t2\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t9\t/a\n", MissingField),
+            (b"3\t1\t0\t2\t9\t/a\tb\tc\n", BadEscape),
+            (b"3\t\t0\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t86401\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t-86401\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t+0\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t-0\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t0100\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t0.5\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\tx\t2\t9\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t-1\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t-0\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t+9\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t09\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t 9\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\tx\t/a\tb\n", BadNumber),
+            (b"3\t1\t0\t2\t18446744073709551616\t/a\tb\n", BadNumber),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -278,28 +299,31 @@ mod tests {
         use DecodeError::{BadEscape, BadNumber, MissingField, UnknownVersion};
 
         let cases: &[(&[u8], DecodeError)] = &[
-            (b"3\t1\t2\t/a\tb\n", UnknownVersion),
+            // The lines of older hooks.
+            (b"1\t1\t2\t/a\tb\n", UnknownVersion),
+            (b"2\t1\t0\t2\t/a\tb\n", UnknownVersion),
+            (b"4\t1\t0\t2\t9\t/a\tb\n", UnknownVersion),
             // The version is checked before anything else.
-            (b"3\tabc\\", UnknownVersion),
-            (b"3\t1\n2\t3\t4\t5\t6\t7\n\n", UnknownVersion),
+            (b"4\tabc\\", UnknownVersion),
+            (b"4\t1\n2\t3\t4\t5\t6\t7\n\n", UnknownVersion),
             (b"", UnknownVersion),
             (b"\n", UnknownVersion),
-            (b"1", MissingField),
-            (b"1\t1\t2\n", MissingField),
-            (b"1\tabc\t2\t/a\tb\n", BadNumber),
-            (b"1\t\t2\t/a\tb\n", BadNumber),
-            (b"1\t1\t-2\t/a\tb\n", BadNumber),
-            (b"1\t1\t4294967296\t/a\tb\n", BadNumber),
-            (b"1\t1\t2\t/a\tb\\\n", BadEscape),
-            (b"1\t1\t2\t/a\\\tb\n", BadEscape),
-            (b"1\t1\t2\t/a\\q\tb\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\\x\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\\x4\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\\x+f\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\\xfg\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\tc\n", BadEscape),
-            (b"1\t1\t2\t/a\tb\n\n", BadEscape),
-            (b"1\t1\t2\t/a\nb\tc\n", BadEscape),
+            (b"3", MissingField),
+            (b"3\t1\t0\t2\n", MissingField),
+            (b"3\tabc\t\t2\t\t/a\tb\n", BadNumber),
+            (b"3\t\t\t2\t\t/a\tb\n", BadNumber),
+            (b"3\t1\t\t-2\t\t/a\tb\n", BadNumber),
+            (b"3\t1\t\t4294967296\t\t/a\tb\n", BadNumber),
+            (b"3\t1\t\t2\t\t/a\tb\\\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\\\tb\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\\q\tb\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\\x\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\\x4\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\\x+f\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\\xfg\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\tc\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\tb\n\n", BadEscape),
+            (b"3\t1\t\t2\t\t/a\nb\tc\n", BadEscape),
         ];
         for (input, expected) in cases {
             let error = HookLine::decode(input).expect_err("the line is bad");
@@ -349,6 +373,7 @@ mod tests {
                     above.checked_sub(86_400).unwrap()
                 }),
                 uid: u32::try_from(self.next() >> 32).unwrap(),
+                position: (self.below(2) == 0).then(|| self.next()),
                 folder: self.bytes(24),
                 command: self.bytes(24),
             }

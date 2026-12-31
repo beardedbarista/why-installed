@@ -8,21 +8,16 @@ fn line(time: i64, uid: u32, folder: &[u8], command: &[u8]) -> HookLine {
         time,
         offset: None,
         uid,
+        position: None,
         folder: folder.to_vec(),
         command: command.to_vec(),
     }
 }
 
-/// A version 2 line with no offset, made of these four fields, exactly as given.
-fn written_as(time: &[u8], uid: &[u8], folder: &[u8], command: &[u8]) -> Vec<u8> {
-    let mut bytes = [&b"2"[..], time, b"", uid, folder, command].join(&b'\t');
-    bytes.push(b'\n');
-    bytes
-}
-
-/// A version 1 line made of these four fields, exactly as given.
+/// A line with no offset and no position, made of these four fields, exactly as
+/// given.
 fn raw(time: &[u8], uid: &[u8], folder: &[u8], command: &[u8]) -> Vec<u8> {
-    let mut bytes = [&b"1"[..], time, uid, folder, command].join(&b'\t');
+    let mut bytes = [&b"3"[..], time, b"", uid, b"", folder, command].join(&b'\t');
     bytes.push(b'\n');
     bytes
 }
@@ -44,7 +39,7 @@ fn assert_round_trips(original: &HookLine) {
     let body = encoded.strip_suffix(b"\n").unwrap_or_default();
     assert!(encoded.ends_with(b"\n"), "no final newline: {shown}");
     assert!(!body.contains(&b'\n'), "a second newline: {shown}");
-    assert_eq!(body.split(|&byte| byte == b'\t').count(), 6, "{shown}");
+    assert_eq!(body.split(|&byte| byte == b'\t').count(), 7, "{shown}");
     assert!(std::str::from_utf8(body).is_ok(), "not UTF-8: {shown}");
     assert_eq!(HookLine::decode(&encoded).as_ref(), Ok(original), "{shown}");
     assert_eq!(HookLine::decode(body).as_ref(), Ok(original), "{shown}");
@@ -96,6 +91,12 @@ fn round_trips_awkward_fields() {
 
 #[test]
 fn round_trips_the_smallest_and_largest_numbers() {
+    for position in [0, u64::MAX] {
+        assert_round_trips(&HookLine {
+            position: Some(position),
+            ..line(0, 0, b"/home/kim", b"apt install hello")
+        });
+    }
     for time in [i64::MIN, -1_773_498_030, -1, 0, i64::MAX] {
         for uid in [0, u32::MAX] {
             assert_round_trips(&line(time, uid, b"/home/kim", b"apt install hello"));
@@ -103,7 +104,7 @@ fn round_trips_the_smallest_and_largest_numbers() {
     }
     assert_eq!(
         line(i64::MIN, u32::MAX, b"", b"").encode(),
-        b"2\t-9223372036854775808\t\t4294967295\t\t\n"
+        b"3\t-9223372036854775808\t\t4294967295\t\t\t\n"
     );
 }
 
@@ -121,7 +122,7 @@ fn writes_hexadecimal_only_for_bytes_that_are_not_utf8() {
     for (field, written) in cases {
         assert_eq!(
             line(0, 0, field, field).encode(),
-            written_as(b"0", b"0", written, written),
+            raw(b"0", b"0", written, written),
             "field: {}",
             field.escape_ascii()
         );
@@ -134,27 +135,30 @@ fn rejects_a_wrong_version_or_field_count() {
         (b"", UnknownVersion),
         (b"\n", UnknownVersion),
         (b"\n\n", UnknownVersion),
-        (b"\t1\t2\t/a\tb\n", UnknownVersion),
-        (b"01\t1\t2\t/a\tb\n", UnknownVersion),
-        (b"10\t1\t2\t/a\tb\n", UnknownVersion),
-        (b"1 \t1\t2\t/a\tb\n", UnknownVersion),
-        (b"\xef\xbb\xbf1\t1\t2\t/a\tb\n", UnknownVersion),
-        (b"3\t\xff\\q\n\n\t\t\t\t\t\t", UnknownVersion),
-        (b"1", MissingField),
-        (b"1\n", MissingField),
-        (b"1\t", MissingField),
-        (b"1\t1", MissingField),
-        (b"1\t1\t2", MissingField),
-        (b"1\t1\t2\t/a", MissingField),
-        (b"1\t1\t2\t/a\n", MissingField),
-        (b"1\t1\t2\t/a\tb\t", BadEscape),
-        (b"1\t1\t2\t/a\tb\t\n", BadEscape),
-        (b"1\t1\t2\t/a\tb\tc\td\n", BadEscape),
-        (b"1\t1\t2\t/a\tb\n\n", BadEscape),
-        (b"1\t1\t2\t/a\tb\nc\n", BadEscape),
-        (b"1\t1\n2\t2\t/a\tb\n", BadEscape),
-        (b"1\t1\t2\n\t/a\tb\n", BadEscape),
-        (b"1\t1\t2\t/a\n\tb\n", BadEscape),
+        (b"\t1\t\t2\t\t/a\tb\n", UnknownVersion),
+        (b"03\t1\t\t2\t\t/a\tb\n", UnknownVersion),
+        (b"30\t1\t\t2\t\t/a\tb\n", UnknownVersion),
+        (b"3 \t1\t\t2\t\t/a\tb\n", UnknownVersion),
+        (b"\xef\xbb\xbf3\t1\t\t2\t\t/a\tb\n", UnknownVersion),
+        (b"1\t1\t2\t/a\tb\n", UnknownVersion),
+        (b"2\t1\t\t2\t/a\tb\n", UnknownVersion),
+        (b"4\t\xff\\q\n\n\t\t\t\t\t\t", UnknownVersion),
+        (b"3", MissingField),
+        (b"3\n", MissingField),
+        (b"3\t", MissingField),
+        (b"3\t1", MissingField),
+        (b"3\t1\t\t2", MissingField),
+        (b"3\t1\t\t2\t", MissingField),
+        (b"3\t1\t\t2\t\t/a", MissingField),
+        (b"3\t1\t\t2\t\t/a\n", MissingField),
+        (b"3\t1\t\t2\t\t/a\tb\t", BadEscape),
+        (b"3\t1\t\t2\t\t/a\tb\t\n", BadEscape),
+        (b"3\t1\t\t2\t\t/a\tb\tc\td\n", BadEscape),
+        (b"3\t1\t\t2\t\t/a\tb\n\n", BadEscape),
+        (b"3\t1\t\t2\t\t/a\tb\nc\n", BadEscape),
+        (b"3\t1\n2\t\t2\t\t/a\tb\n", BadEscape),
+        (b"3\t1\t\t2\n\t\t/a\tb\n", BadEscape),
+        (b"3\t1\t\t2\t\t/a\n\tb\n", BadEscape),
     ];
     for (input, expected) in cases {
         assert_error(input, expected);

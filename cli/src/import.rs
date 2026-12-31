@@ -1,7 +1,7 @@
 //! Gives apt's entries the folders the hook saw, and saves what was installed.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -40,18 +40,18 @@ pub fn damaged(skipped: usize) -> String {
     format!("Skipped {skipped} damaged {entries}.\n")
 }
 
-/// The longest a hook line's clock can be before apt's entry, in seconds, and
-/// be its own. Summer time moves clocks by 30 minutes at the least, so a gap
-/// under that cannot hide such a step.
+/// The longest after its hook line that apt's entry can start, in seconds: two
+/// days, for a question that was left waiting.
+const MAX_WAIT: i64 = 172_800;
+
+/// How far from an entry a line that lacks a fact casts doubt on it, in seconds:
+/// three days.
+const MAX_DOUBT: i64 = 259_200;
+
+/// The longest a hook line's clock can be before apt's entry for its offset to
+/// be the entry's, in seconds. Summer time moves clocks by 30 minutes at the
+/// least, so a gap under that cannot hide such a step.
 const MAX_AGE: i64 = 1_799;
-
-/// The offsets from UTC that clocks can have, in seconds: -12 to +14 hours.
-const WESTMOST: i64 = -43_200;
-const EASTMOST: i64 = 50_400;
-
-/// How much later than apt's entry its own line can seem, after the clocks went
-/// back between the two.
-const STEP_BACK: i64 = 3_600;
 
 /// How long a command in apt's log must be to have perhaps been cut short.
 const CUT_AT: usize = 100;
@@ -66,6 +66,14 @@ pub struct Clocks {
     pub local: Option<i64>,
 }
 
+/// An entry and what is known of when and where apt wrote it.
+pub struct Timed {
+    /// The number of its log among those read. The higher it is, the newer.
+    pub log: usize,
+    pub clocks: Clocks,
+    pub entry: Entry,
+}
+
 /// What the hook's log tells about an entry.
 #[derive(Debug, PartialEq)]
 pub struct Matched {
@@ -77,122 +85,188 @@ pub struct Matched {
     pub utc_offset: Option<i32>,
 }
 
-/// The line that an entry takes as its own.
+/// An entry that can be looked up by its place.
 #[derive(Clone, Copy)]
-struct Taken<'a> {
-    /// Its place in the log.
+struct Start {
+    wall: i64,
+    log: usize,
+    /// Its number among all the entries.
     number: usize,
-    line: &'a HookLine,
-    offset: i32,
 }
 
-/// What the hook's log tells about each entry, in the order of the entries. A
-/// hook line is used for one entry at most, and the earlier entry comes first.
-///
-/// An unknown folder is better than a wrong one, so an entry gets nothing when
-/// its line is in doubt.
-#[must_use]
-pub fn match_folders(entries: &[(Clocks, Entry)], hooks: &[HookLine]) -> Vec<Matched> {
-    // Every line is taken first: the doubts depend on which ones are left.
-    let mut oldest_first: Vec<usize> = (0..entries.len()).collect();
-    oldest_first.sort_by_key(|&index| entries.get(index).map(|(clocks, _)| clocks.wall));
-    let mut used = BTreeSet::new();
-    let mut taken = vec![None; entries.len()];
-    for index in oldest_first {
-        let (Some((clocks, entry)), Some(own)) = (entries.get(index), taken.get_mut(index)) else {
+/// The entries at each place in a log, in the order of their clocks, and of two
+/// in one second the one in the older log first.
+struct Places(BTreeMap<u64, Vec<Start>>);
+
+impl Places {
+    fn new(entries: &[Timed]) -> Places {
+        let mut places: BTreeMap<u64, Vec<Start>> = BTreeMap::new();
+        for (number, timed) in entries.iter().enumerate() {
+            if let (Some(wall), Some(position)) = (timed.clocks.wall, timed.entry.position) {
+                places.entry(position).or_default().push(Start {
+                    wall,
+                    log: timed.log,
+                    number,
+                });
+            }
+        }
+        for starts in places.values_mut() {
+            starts.sort_by_key(|start| (start.wall, start.log));
+        }
+        Places(places)
+    }
+
+    fn at(&self, position: u64) -> &[Start] {
+        self.0.get(&position).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The lines that belong to an entry.
+#[derive(Clone, Copy)]
+struct Claim<'a> {
+    /// The one written last, which is the entry's own.
+    line: &'a HookLine,
+    /// What its clock showed.
+    shown: i64,
+    offset: i32,
+    /// Whether no other line belongs to the entry.
+    alone: bool,
+}
+
+/// For each entry, the lines that belong to it: those from its place whose entry
+/// it is the first to be able to be.
+fn claims<'a>(entries: usize, places: &Places, hooks: &'a [HookLine]) -> Vec<Option<Claim<'a>>> {
+    let mut claims: Vec<Option<Claim>> = vec![None; entries];
+    for line in hooks {
+        let (Some(position), Some(offset)) = (line.position, line.offset) else {
             continue;
         };
-        *own = clocks
-            .wall
-            .and_then(|wall| latest(wall, entry, hooks))
-            .filter(|found| used.insert(found.number));
+        let shown = line.time.saturating_add(i64::from(offset));
+        let starts = places.at(position);
+        let first = starts.partition_point(|start| start.wall < shown);
+        let claimed = starts
+            .get(first)
+            .filter(|start| start.wall.saturating_sub(shown) <= MAX_WAIT)
+            .and_then(|start| claims.get_mut(start.number));
+        if let Some(claim) = claimed {
+            *claim = Some(Claim {
+                line,
+                shown,
+                offset,
+                alone: claim.is_none(),
+            });
+        }
     }
+    claims
+}
+
+/// The lines that could be anyone's, by their place, if they have one, and their
+/// time: those without a position, and those without an offset.
+struct Doubts<'a>(BTreeMap<(Option<u64>, i64), Vec<&'a HookLine>>);
+
+impl<'a> Doubts<'a> {
+    fn new(hooks: &'a [HookLine]) -> Doubts<'a> {
+        let mut doubts: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for line in hooks {
+            if line.position.is_none() || line.offset.is_none() {
+                doubts
+                    .entry((line.position, line.time))
+                    .or_default()
+                    .push(line);
+            }
+        }
+        Doubts(doubts)
+    }
+
+    /// Whether one of them could be the own line of this entry. Its time is
+    /// compared with the clock reading as it stands.
+    fn cast_on(&self, wall: i64, position: u64, entry: &Entry) -> bool {
+        let from = wall.saturating_sub(MAX_DOUBT);
+        let to = wall.saturating_add(MAX_DOUBT);
+        [None, Some(position)].into_iter().any(|place| {
+            self.0
+                .range((place, from)..=(place, to))
+                .flat_map(|(_, lines)| lines)
+                .any(|line| belongs(line, entry))
+        })
+    }
+}
+
+/// The entry's own line, if there is one and nothing puts it in doubt.
+fn own<'a>(
+    timed: &Timed,
+    claim: Claim<'a>,
+    places: &Places,
+    doubts: &Doubts,
+) -> Option<(i64, Claim<'a>)> {
+    let (wall, position) = (timed.clocks.wall?, timed.entry.position?);
+    // Another run's line was written last, or apt logged no command.
+    if !belongs(claim.line, &timed.entry) {
+        return None;
+    }
+    // A new log begins at 0, and so does each of them.
+    if position == 0 && !claim.alone {
+        return None;
+    }
+    // Within one second, the line could be that of another entry at this place,
+    // or of the first entry of a newer log.
+    if claim.shown == wall {
+        let near = |start: &Start| start.wall.abs_diff(wall) <= MAX_WAIT.unsigned_abs();
+        // The entry itself is one of those found here.
+        if places
+            .at(position)
+            .iter()
+            .filter(|start| near(start))
+            .count()
+            > 1
+        {
+            return None;
+        }
+        let began = |start: &Start| start.log > timed.log && start.wall == wall;
+        if places.at(0).iter().any(began) {
+            return None;
+        }
+    }
+    (!doubts.cast_on(wall, position, &timed.entry)).then_some((wall, claim))
+}
+
+/// What the hook's log tells about each entry, in the order of the entries.
+///
+/// Apt adds its entry where its log ended when the hook ran, so the hook's lines
+/// are matched by that place, and not by the clock, which only says which of the
+/// logs is meant. An unknown folder is better than a wrong one, so an entry gets
+/// nothing when its line is in doubt.
+#[must_use]
+pub fn match_folders(entries: &[Timed], hooks: &[HookLine]) -> Vec<Matched> {
+    let places = Places::new(entries);
+    let doubts = Doubts::new(hooks);
     entries
         .iter()
-        .zip(taken)
-        .map(|((clocks, entry), own)| {
-            let sure = own.zip(clocks.wall).filter(|&(own, wall)| {
-                !may_be_unzoned(wall, entry, hooks)
-                    && !may_look_later(wall, entry, own, hooks, &used)
-            });
-            let Some((own, wall)) = sure else {
+        .zip(claims(entries.len(), &places, hooks))
+        .map(|(timed, claim)| {
+            let clocks = timed.clocks;
+            let Some((wall, claim)) = claim.and_then(|claim| own(timed, claim, &places, &doubts))
+            else {
                 return Matched {
                     folder: None,
                     time: clocks.local,
                     utc_offset: None,
                 };
             };
+            // After a longer wait, the clocks may have changed.
+            let exact = wall.saturating_sub(claim.shown) <= MAX_AGE;
+            let folder = &claim.line.folder;
             Matched {
-                folder: (!own.line.folder.is_empty())
-                    .then(|| String::from_utf8_lossy(&own.line.folder).into_owned()),
-                time: Some(wall.saturating_sub(i64::from(own.offset))),
-                utc_offset: Some(own.offset),
+                folder: (!folder.is_empty()).then(|| String::from_utf8_lossy(folder).into_owned()),
+                time: if exact {
+                    Some(wall.saturating_sub(i64::from(claim.offset)))
+                } else {
+                    clocks.local
+                },
+                utc_offset: exact.then_some(claim.offset),
             }
         })
         .collect()
-}
-
-/// The entry's own line, going by the clock: the latest one before it, if that
-/// one is near enough and has its user and command. An older one belongs to
-/// another run, since apt runs one install at a time. A line without an offset
-/// does not say what its clock showed, so it is never taken.
-fn latest<'a>(wall: i64, entry: &Entry, hooks: &'a [HookLine]) -> Option<Taken<'a>> {
-    // Of two that are equally near, the one written last is taken.
-    let (age, found) = hooks
-        .iter()
-        .enumerate()
-        .filter_map(|(number, line)| {
-            let offset = line.offset?;
-            let shown = line.time.saturating_add(i64::from(offset));
-            let found = Taken {
-                number,
-                line,
-                offset,
-            };
-            Some((wall.saturating_sub(shown), found))
-        })
-        .filter(|&(age, _)| age >= 0)
-        .rev()
-        .min_by_key(|&(age, _)| age)?;
-    // If it is the entry's own, apt started then. A line written after it and
-    // before that is of a later run, whatever it says about its clock.
-    let started = wall.saturating_sub(i64::from(found.offset));
-    let overtaken = hooks.iter().enumerate().any(|(number, line)| {
-        (line.time, number) > (found.line.time, found.number) && line.time <= started
-    });
-    (age <= MAX_AGE && belongs(found.line, entry) && !overtaken).then_some(found)
-}
-
-/// Whether a line without an offset could be the entry's own, made under some
-/// offset that clocks can have.
-fn may_be_unzoned(wall: i64, entry: &Entry, hooks: &[HookLine]) -> bool {
-    let apart = WESTMOST..=EASTMOST.saturating_add(MAX_AGE);
-    hooks.iter().any(|line| {
-        line.offset.is_none()
-            && apart.contains(&wall.saturating_sub(line.time))
-            && belongs(line, entry)
-    })
-}
-
-/// Whether a line written after the one taken, and left over, could be the
-/// entry's own, seeming later than the entry because the clocks went back.
-fn may_look_later(
-    wall: i64,
-    entry: &Entry,
-    own: Taken<'_>,
-    hooks: &[HookLine],
-    used: &BTreeSet<usize>,
-) -> bool {
-    hooks.iter().enumerate().any(|(number, line)| {
-        let Some(offset) = line.offset else {
-            return false;
-        };
-        let shown = line.time.saturating_add(i64::from(offset));
-        (line.time, number) > (own.line.time, own.number)
-            && (1..=STEP_BACK).contains(&shown.saturating_sub(wall))
-            && !used.contains(&number)
-            && belongs(line, entry)
-    })
 }
 
 /// Whether the hook line has the user and the command of the entry.
@@ -232,18 +306,18 @@ fn logged_installs(
     let hooks = hook_lines(&paths.hook_log, report);
 
     let mut timed = Vec::new();
-    for entry in entries {
+    for (log, entry) in entries {
         let clocks = Clocks {
             wall: store.read_as_utc(&entry.start_local)?,
             local: store.to_epoch(&entry.start_local)?,
         };
-        timed.push((clocks, entry));
+        timed.push(Timed { log, clocks, entry });
     }
     let matched = match_folders(&timed, &hooks);
     Ok(timed
         .iter()
         .zip(matched)
-        .flat_map(|((_, entry), matched)| logged(entry, &matched))
+        .flat_map(|(timed, matched)| logged(&timed.entry, &matched))
         .collect())
 }
 
@@ -398,11 +472,36 @@ fn history_logs(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
     }
     logs.sort();
-    Ok(logs.into_iter().map(|(_, path)| path).collect())
+    let mut paths: Vec<PathBuf> = logs.into_iter().map(|(_, path)| path).collect();
+    // While a log is being compressed, both files are there, and the compressed
+    // one is half written.
+    let all: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+    paths.retain(|path| !is_gzipped(path) || !all.contains(&path.with_extension("")));
+    Ok(paths)
 }
 
-/// What every readable history log says was installed.
-fn apt_entries(folder: &Path, report: &mut Report) -> Vec<Entry> {
+fn is_gzipped(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "gz")
+}
+
+/// What a history log holds. One that has been compressed and removed since it
+/// was listed is read from the compressed file.
+fn read_log(path: &Path) -> Result<Vec<u8>, Error> {
+    system::read_maybe_gzip(path).or_else(|error| {
+        let mut compressed = path.as_os_str().to_owned();
+        compressed.push(".gz");
+        let compressed = PathBuf::from(compressed);
+        if !is_gzipped(path) && !path.exists() && compressed.exists() {
+            system::read_maybe_gzip(&compressed)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// What every readable history log says was installed, and the number of the log
+/// that says it.
+fn apt_entries(folder: &Path, report: &mut Report) -> Vec<(usize, Entry)> {
     let unread = |why: String| {
         format!(
             "{why} in {}, so nothing was read from apt's logs",
@@ -424,12 +523,12 @@ fn apt_entries(folder: &Path, report: &mut Report) -> Vec<Entry> {
             .push(unread("there is no history log".to_string()));
     }
     let mut entries = Vec::new();
-    for log in logs {
-        match system::read_maybe_gzip(&log) {
+    for (number, log) in logs.iter().enumerate() {
+        match read_log(log) {
             Ok(text) => {
                 let parsed = apt_log::parse(&text);
                 report.skipped = report.skipped.saturating_add(parsed.skipped);
-                entries.extend(parsed.entries);
+                entries.extend(parsed.entries.into_iter().map(|entry| (number, entry)));
             }
             Err(error) => report.warnings.push(error.to_string()),
         }
@@ -479,18 +578,23 @@ mod tests {
     use hook::HookLine;
 
     use super::{
-        Clocks, Matched, Paths, Report, import_all, match_folders, refresh, typed_installs,
+        Clocks, Matched, Paths, Report, Timed, import_all, match_folders, read_log, refresh,
+        typed_installs,
     };
     use crate::apt_log::Entry;
     use crate::scratch::Scratch;
     use crate::shell_history::Typed;
     use crate::store::{Install, Source, Store};
 
+    /// Where the entries and lines of most tests here are.
+    const PLACE: u64 = 100;
+
     fn entry(uid: Option<u32>, command: Option<&str>) -> Entry {
         Entry {
             start_local: "2026-03-14 10:20:30".to_string(),
             command: command.map(str::to_string),
             uid,
+            position: Some(PLACE),
             installed: Vec::new(),
         }
     }
@@ -503,9 +607,27 @@ mod tests {
         }
     }
 
+    /// `entry` of the newest log, started when `clocks` say.
+    fn timed(clocks: Clocks, entry: Entry) -> Timed {
+        Timed {
+            log: 0,
+            clocks,
+            entry,
+        }
+    }
+
     /// An entry of sam's, `apt install jq`, at `time`.
-    fn at(time: i64) -> (Clocks, Entry) {
-        (clocks(time), entry(Some(1000), Some("apt install jq")))
+    fn at(time: i64) -> Timed {
+        timed(clocks(time), entry(Some(1000), Some("apt install jq")))
+    }
+
+    /// The same at another place in another log: the higher the number, the
+    /// newer.
+    fn placed(time: i64, log: usize, position: u64) -> Timed {
+        let mut placed = at(time);
+        placed.log = log;
+        placed.entry.position = Some(position);
+        placed
     }
 
     /// A line made in UTC.
@@ -514,13 +636,20 @@ mod tests {
             time,
             offset: Some(0),
             uid: 1000,
+            position: Some(PLACE),
             folder: folder.as_bytes().to_vec(),
             command: b"apt install jq".to_vec(),
         }
     }
 
-    /// A line that does not say what the clock showed: version 1, or `date`
-    /// failed.
+    fn line_at(time: i64, position: u64, folder: &str) -> HookLine {
+        HookLine {
+            position: Some(position),
+            ..hook(time, folder)
+        }
+    }
+
+    /// A line that does not say what the clock showed: `date` failed.
     fn unzoned(time: i64, folder: &str) -> HookLine {
         HookLine {
             offset: None,
@@ -528,7 +657,15 @@ mod tests {
         }
     }
 
-    fn folders(entries: &[(Clocks, Entry)], hooks: &[HookLine]) -> Vec<Option<String>> {
+    /// A line that does not say how long apt's log was.
+    fn unplaced(time: i64, folder: &str) -> HookLine {
+        HookLine {
+            position: None,
+            ..hook(time, folder)
+        }
+    }
+
+    fn folders(entries: &[Timed], hooks: &[HookLine]) -> Vec<Option<String>> {
         match_folders(entries, hooks)
             .into_iter()
             .map(|matched| matched.folder)
@@ -543,36 +680,230 @@ mod tests {
         Some(folder.to_string())
     }
 
+    /// Apt adds its entry where the log ended when the hook ran.
     #[test]
-    fn matches_the_latest_earlier_line() {
-        let hooks = [hook(100, "/home/sam/old"), hook(200, "/home/sam/web")];
+    fn takes_the_line_of_the_entrys_place() {
+        let hooks = [
+            line_at(200, 100, "/home/sam/web"),
+            line_at(201, 900, "/home/sam/other"),
+        ];
         assert_eq!(folders(&[at(205)], &hooks), [some("/home/sam/web")]);
-        let reversed = [hook(200, "/home/sam/web"), hook(100, "/home/sam/old")];
-        assert_eq!(folders(&[at(205)], &reversed), [some("/home/sam/web")]);
-        // A line written in the same second is not later.
-        assert_eq!(folders(&[at(200)], &hooks), [some("/home/sam/web")]);
+        assert_eq!(folders(&[placed(205, 0, 101)], &hooks), [None]);
+    }
+
+    #[test]
+    fn a_line_belongs_from_its_own_second_up_to_two_days_later() {
+        let line = [hook(1_000_000, "/home/sam/web")];
+        for (after, found) in [
+            (-1, false),
+            (0, true),
+            (1_860, true),
+            (172_800, true),
+            (172_801, false),
+        ] {
+            let entry = at(1_000_000 + after);
+            assert_eq!(folders(&[entry], &line)[0].is_some(), found, "{after}");
+        }
+        assert_eq!(folders(&[at(i64::MAX)], &[hook(i64::MIN, "/a")]), [None]);
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_first_entry_that_can_have_it() {
+        let line = [hook(200, "/home/sam/web")];
+        let found = some("/home/sam/web");
+        // The earlier of two, in whatever order they come and whichever log.
+        let entries = [placed(207, 0, PLACE), placed(205, 1, PLACE)];
+        assert_eq!(folders(&entries, &line), [None, found.clone()]);
+        let entries = [placed(205, 0, PLACE), placed(207, 1, PLACE)];
+        assert_eq!(folders(&entries, &line), [found.clone(), None]);
+        // Of two in one second, the one in the older log.
+        let entries = [placed(205, 1, PLACE), placed(205, 0, PLACE)];
+        assert_eq!(folders(&entries, &line), [None, found]);
+    }
+
+    /// A new log begins at 0, so several runs can have had lines there.
+    #[test]
+    fn takes_nothing_at_the_start_of_a_log_with_two_lines() {
+        let entries = [placed(205, 0, 0)];
+        let web = line_at(200, 0, "/home/sam/web");
+        let api = line_at(201, 0, "/home/sam/api");
+        assert_eq!(
+            folders(&entries, std::slice::from_ref(&web)),
+            [some("/home/sam/web")]
+        );
+        assert_eq!(folders(&entries, &[web, api]), [None]);
+    }
+
+    /// Anywhere else, the runs before the last one added nothing to the log.
+    #[test]
+    fn of_the_lines_of_a_place_takes_the_one_written_last() {
+        let stopped = || hook(100, "/home/sam/old");
+        let own = || hook(200, "/home/sam/web");
+        let hooks = [stopped(), own()];
+        assert_eq!(folders(&[at(205)], &hooks), [some("/home/sam/web")]);
+        // Also after the clock was set back between the two.
+        let later = hook(150, "/home/sam/web");
+        assert_eq!(
+            folders(&[at(205)], &[own(), later]),
+            [some("/home/sam/web")]
+        );
+        let upgrade = HookLine {
+            command: b"apt upgrade".to_vec(),
+            ..hook(201, "/home/sam/api")
+        };
+        let another_user = HookLine {
+            uid: 1001,
+            ..hook(201, "/home/sam/api")
+        };
+        // No earlier line is tried.
+        for other in [upgrade, another_user] {
+            assert_eq!(folders(&[at(205)], &[own(), other]), [None]);
+        }
+    }
+
+    /// In one second, the entry could be either of two that were written there.
+    #[test]
+    fn doubts_a_line_of_the_entrys_second_with_another_entry_at_its_place() {
+        let mut other = placed(0, 1, PLACE);
+        other.entry = entry(Some(1001), None);
+        let found = |line: i64, other_at: i64| {
+            let mut other = placed(other_at, 1, PLACE);
+            other.entry = entry(Some(1001), None);
+            let entries = [at(1_000_000), other];
+            folders(&entries, &[hook(line, "/home/sam/web")]).remove(0)
+        };
+        for apart in [-172_800, -1, 0, 1, 172_800] {
+            assert_eq!(found(1_000_000, 1_000_000 + apart), None, "{apart}");
+        }
+        for apart in [-172_801, 172_801] {
+            assert!(found(1_000_000, 1_000_000 + apart).is_some(), "{apart}");
+        }
+        // A line from an earlier second is in no doubt, if it is not the other's.
+        assert!(found(999_999, 1_100_000).is_some());
+        // One at another place says nothing.
+        let entries = [at(200), placed(200, 1, PLACE + 1)];
+        assert_eq!(
+            folders(&entries, &[hook(200, "/home/sam/web")]),
+            [some("/home/sam/web"), None]
+        );
+    }
+
+    /// The hook of the first run in a new log can have written its line in the
+    /// second of the last entry of the old one.
+    #[test]
+    fn doubts_a_line_of_the_second_in_which_a_newer_log_began() {
+        let found = |entry_log: usize, newer_start: i64| {
+            let entries = [placed(200, entry_log, PLACE), placed(newer_start, 1, 0)];
+            folders(&entries, &[hook(200, "/home/sam/web")]).remove(0)
+        };
+        assert_eq!(found(0, 200), None);
+        assert_eq!(found(0, 201), some("/home/sam/web"));
+        // A log that is older than the entry's.
+        assert_eq!(found(2, 200), some("/home/sam/web"));
+        // And a line from before that second.
+        let entries = [placed(201, 0, PLACE), placed(201, 1, 0)];
+        assert_eq!(
+            folders(&entries, &[hook(200, "/home/sam/web")]),
+            [some("/home/sam/web"), None]
+        );
+    }
+
+    #[test]
+    fn gives_nothing_to_an_entry_without_a_place_or_a_clock() {
+        let line = [hook(200, "/home/sam/web"), unplaced(200, "/home/sam/web")];
+        let mut nowhere = at(205);
+        nowhere.entry.position = None;
+        assert_eq!(folders(&[nowhere], &line[..1]), [None]);
+        let mut timeless = at(205);
+        timeless.clocks = Clocks {
+            wall: None,
+            local: None,
+        };
+        assert_eq!(
+            match_folders(&[timeless], &line),
+            [Matched {
+                folder: None,
+                time: None,
+                utc_offset: None,
+            }]
+        );
+    }
+
+    /// Either could be the entry's own, and it is not known to be the last.
+    #[test]
+    fn doubts_a_match_that_a_line_missing_a_fact_could_be() {
+        let found = |other: HookLine| {
+            let hooks = [other, hook(999_998, "/home/sam/web")];
+            folders(&[at(1_000_000)], &hooks).remove(0)
+        };
+        for ago in [-259_200, -1, 0, 3_600, 259_200] {
+            let time = 1_000_000 - ago;
+            assert_eq!(found(unzoned(time, "/home/sam/a")), None, "{ago}");
+            assert_eq!(found(unplaced(time, "/home/sam/a")), None, "{ago}");
+        }
+        let web = some("/home/sam/web");
+        for ago in [-259_201, 259_201] {
+            let time = 1_000_000 - ago;
+            assert_eq!(found(unzoned(time, "/home/sam/a")), web, "{ago}");
+            assert_eq!(found(unplaced(time, "/home/sam/a")), web, "{ago}");
+        }
+        // One at another place, and one of another command or user.
+        let elsewhere = HookLine {
+            position: Some(PLACE + 1),
+            ..unzoned(999_999, "/home/sam/a")
+        };
+        let another_command = HookLine {
+            command: b"apt install curl".to_vec(),
+            ..unplaced(999_999, "/home/sam/a")
+        };
+        let another_user = HookLine {
+            uid: 1001,
+            ..unzoned(999_999, "/home/sam/a")
+        };
+        for other in [elsewhere, another_command, another_user] {
+            assert_eq!(found(other), web);
+        }
+    }
+
+    /// After half an hour, clocks may have been moved for summer time, so only
+    /// the folder is taken from the line.
+    #[test]
+    fn takes_the_time_only_from_a_line_under_half_an_hour_old() {
+        // Apt showed 100 000, five hours behind UTC.
+        let entries = [timed(
+            Clocks {
+                wall: Some(100_000),
+                local: Some(7),
+            },
+            entry(Some(1000), Some("apt install jq")),
+        )];
+        for (age, time, offset) in [
+            (0, 118_000, Some(-18_000)),
+            (1_799, 118_000, Some(-18_000)),
+            (1_800, 7, None),
+            // A wait of 31 minutes at apt's question.
+            (1_860, 7, None),
+            // The clocks went forward an hour during one.
+            (3_660, 7, None),
+        ] {
+            let line = hook_in(118_000 - age, -18_000, "/home/sam/web");
+            assert_eq!(
+                match_folders(&entries, &[line]),
+                [matched(Some("/home/sam/web"), time, offset)],
+                "{age}"
+            );
+        }
     }
 
     #[test]
     fn answers_in_the_order_of_the_entries() {
-        let hooks = [hook(300, "/home/sam/api"), hook(100, "/home/sam/web")];
+        let hooks = [
+            line_at(300, 900, "/home/sam/api"),
+            line_at(100, PLACE, "/home/sam/web"),
+        ];
         assert_eq!(
-            folders(&[at(305), at(105)], &hooks),
+            folders(&[placed(305, 0, 900), at(105)], &hooks),
             [some("/home/sam/api"), some("/home/sam/web")]
-        );
-    }
-
-    #[test]
-    fn uses_each_line_once() {
-        let hooks = [hook(200, "/home/sam/web")];
-        assert_eq!(
-            folders(&[at(205), at(206)], &hooks),
-            [some("/home/sam/web"), None]
-        );
-        // The earlier entry has the better claim, in whatever order they come.
-        assert_eq!(
-            folders(&[at(206), at(205)], &hooks),
-            [None, some("/home/sam/web")]
         );
     }
 
@@ -599,21 +930,6 @@ mod tests {
         assert_eq!(folders(&[at(205)], &[other]), [None]);
     }
 
-    #[test]
-    fn never_uses_a_line_of_another_run() {
-        let upgrade = HookLine {
-            command: b"apt upgrade".to_vec(),
-            ..hook(202, "/home/sam/web")
-        };
-        let hooks = [hook(200, "/home/sam/web"), upgrade];
-        assert_eq!(folders(&[at(205)], &hooks), [None]);
-
-        let hooks = [hook(200, "/home/sam/web")];
-        assert_eq!(folders(&[at(1_999)], &hooks), [some("/home/sam/web")]);
-        assert_eq!(folders(&[at(2_000)], &hooks), [None]);
-        assert_eq!(folders(&[at(i64::MAX)], &[hook(i64::MIN, "/a")]), [None]);
-    }
-
     /// The log is only appended to, so of two lines of one second, the one
     /// written last is the later run's.
     #[test]
@@ -630,15 +946,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn never_goes_back_from_a_line_that_is_used() {
-        let hooks = [hook(100, "/home/sam/old"), hook(200, "/home/sam/web")];
-        assert_eq!(
-            folders(&[at(205), at(206)], &hooks),
-            [some("/home/sam/web"), None]
-        );
-    }
-
     /// The computer moved two hours east between two installs and the first
     /// import. Both have their own line, without an offset.
     #[test]
@@ -648,7 +955,7 @@ mod tests {
                 wall: Some(time),
                 local: time.checked_sub(7_200),
             };
-            (clocks, entry(Some(1000), Some("apt install jq")))
+            timed(clocks, entry(Some(1000), Some("apt install jq")))
         };
         let hooks = [
             unzoned(100_000, "/home/sam/a"),
@@ -663,7 +970,7 @@ mod tests {
     #[test]
     fn a_half_hour_forward_between_hook_and_entry_gives_no_exact_time() {
         let installed = 1_791_041_400;
-        let entries = [(
+        let entries = [timed(
             Clocks {
                 wall: Some(installed + 39_600),
                 local: Some(installed),
@@ -672,8 +979,7 @@ mod tests {
         )];
         let line = hook_in(installed - 1, 37_800, "/home/sam/web");
         let found = match_folders(&entries, &[line]).remove(0);
-        assert_eq!(found.folder, None);
-        assert_eq!(found.time, Some(installed));
+        assert_eq!(found, matched(Some("/home/sam/web"), installed, None));
     }
 
     /// New York's clocks go back between the hook and apt's entry, so the own
@@ -681,23 +987,24 @@ mod tests {
     #[test]
     fn a_step_back_between_hook_and_entry_takes_no_older_line() {
         let installed = 1_793_512_800;
-        let entries = [(
+        let entries = [timed(
             Clocks {
                 wall: Some(installed - 18_000),
                 local: Some(installed),
             },
             entry(Some(1000), Some("apt install jq")),
         )];
-        let hooks = [
-            hook_in(installed - 5_400, -14_400, "/home/sam/a"),
-            hook_in(installed - 1, -14_400, "/home/sam/b"),
-        ];
+        let older = HookLine {
+            position: Some(0),
+            ..hook_in(installed - 5_400, -14_400, "/home/sam/a")
+        };
+        let hooks = [older, hook_in(installed - 1, -14_400, "/home/sam/b")];
         assert_eq!(folders(&entries, &hooks), [None]);
     }
 
     #[test]
     fn matches_root_without_a_user() {
-        let entries = [(clocks(205), entry(None, Some("apt install jq")))];
+        let entries = [timed(clocks(205), entry(None, Some("apt install jq")))];
         let root = HookLine {
             uid: 0,
             ..hook(200, "/root")
@@ -708,7 +1015,7 @@ mod tests {
 
     #[test]
     fn gives_no_folder_without_a_command() {
-        let entries = [(clocks(205), entry(Some(1000), None))];
+        let entries = [timed(clocks(205), entry(Some(1000), None))];
         let empty = HookLine {
             command: Vec::new(),
             ..hook(200, "/home/sam/web")
@@ -717,7 +1024,7 @@ mod tests {
     }
 
     fn pair(logged: &str, typed: &[u8]) -> Option<String> {
-        let entries = [(clocks(205), entry(Some(1000), Some(logged)))];
+        let entries = [timed(clocks(205), entry(Some(1000), Some(logged)))];
         let line = HookLine {
             command: typed.to_vec(),
             ..hook(200, "/home/sam/web")
@@ -830,18 +1137,15 @@ mod tests {
             match_folders(&entries, &[line]),
             [matched(Some("/home/sam/web"), 118_000, Some(-18_000))]
         );
-        // The age is the gap between the clocks: less than half an hour.
-        for (before, found) in [(0, true), (1_799, true), (1_800, false), (-1, false)] {
-            let line = hook_in(118_000 - before, -18_000, "/home/sam/web");
-            let folder = folders(&entries, &[line]).remove(0);
-            assert_eq!(folder.is_some(), found, "{before}");
-        }
+        // A line that shows a later second than apt did is not the entry's.
+        let line = hook_in(118_001, -18_000, "/home/sam/web");
+        assert_eq!(folders(&entries, &[line]), [None]);
     }
 
     #[test]
     fn an_offset_of_zero_is_not_unknown() {
         // A computer five hours behind UTC reads apt's text as 18 000 later.
-        let entries = [(
+        let entries = [timed(
             Clocks {
                 wall: Some(100_000),
                 local: Some(118_000),
@@ -862,7 +1166,7 @@ mod tests {
 
     #[test]
     fn keeps_the_converted_time_without_a_match() {
-        let entries = [(
+        let entries = [timed(
             Clocks {
                 wall: Some(100_000),
                 local: Some(118_000),
@@ -880,7 +1184,7 @@ mod tests {
     /// knows its own zone.
     #[test]
     fn needs_no_converted_time_for_a_line_with_an_offset() {
-        let entries = [(
+        let entries = [timed(
             Clocks {
                 wall: Some(100_000),
                 local: None,
@@ -910,133 +1214,14 @@ mod tests {
         );
     }
 
-    /// It could be the entry's own, made where the clocks were 12 hours behind
-    /// UTC to 14 hours ahead, less than half an hour before the entry.
-    #[test]
-    fn doubts_a_match_that_a_line_without_an_offset_could_be() {
-        let found = |other: HookLine| {
-            let hooks = [other, hook(99_998, "/home/sam/web")];
-            folders(&[at(100_000)], &hooks).remove(0)
-        };
-        let written = |ago: i64| unzoned(100_000_i64.checked_sub(ago).unwrap(), "/home/sam/a");
-        // The first and last that could be, and the next ones out.
-        for ago in [3_600, 52_199, -43_200] {
-            assert_eq!(found(written(ago)), None, "{ago}");
-        }
-        for ago in [52_200, -43_201] {
-            assert_eq!(found(written(ago)), some("/home/sam/web"), "{ago}");
-        }
-        let another_command = HookLine {
-            command: b"apt install curl".to_vec(),
-            ..written(3_600)
-        };
-        let another_user = HookLine {
-            uid: 1001,
-            ..written(3_600)
-        };
-        for other in [another_command, another_user] {
-            assert_eq!(found(other), some("/home/sam/web"));
-        }
-    }
-
-    /// A line written between another and the entry is of a later run, whether
-    /// or not it says what the clock showed.
-    #[test]
-    fn never_goes_back_past_a_line_without_an_offset() {
-        let upgrade = |time: i64| HookLine {
-            command: b"apt upgrade".to_vec(),
-            ..unzoned(time, "/home/sam/a")
-        };
-        let found = |other: HookLine| {
-            let hooks = [hook(99_000, "/home/sam/web"), other];
-            folders(&[at(100_000)], &hooks).remove(0)
-        };
-        assert_eq!(found(upgrade(99_500)), None);
-        // One from before the line, and one from after the entry.
-        assert_eq!(found(upgrade(98_000)), some("/home/sam/web"));
-        assert_eq!(found(upgrade(100_001)), some("/home/sam/web"));
-    }
-
-    /// The own line of an install seems later than its entry if the clocks
-    /// went back between them.
-    #[test]
-    fn takes_no_line_when_the_own_one_may_look_later() {
-        let entries = [(
-            Clocks {
-                wall: Some(100_000),
-                local: Some(118_000),
-            },
-            entry(Some(1000), Some("apt install jq")),
-        )];
-        // Written after the moment the entry would have started, had the older
-        // line been its own, and showing a clock `after` seconds past it.
-        let found = |after: i64| {
-            let offset = i32::try_from(after.checked_sub(2).unwrap()).unwrap();
-            let later = hook_in(100_002, offset, "/home/sam/b");
-            match_folders(&entries, &[hook(99_000, "/home/sam/a"), later]).remove(0)
-        };
-        for after in [1, 3_600] {
-            assert_eq!(found(after), matched(None, 118_000, None), "{after}");
-        }
-        assert_eq!(found(3_601), matched(Some("/home/sam/a"), 100_000, Some(0)));
-        // One that another entry takes is not this one's.
-        let hooks = [
-            hook(99_000, "/home/sam/a"),
-            hook_in(100_002, 598, "/home/sam/b"),
-        ];
-        assert_eq!(
-            folders(&[at(100_000), at(100_602)], &hooks),
-            [some("/home/sam/a"), some("/home/sam/b")]
-        );
-    }
-
-    /// The nearest cases to those above that must still match: a line that seems
-    /// later than the entry and cannot be its own.
-    #[test]
-    fn a_line_that_cannot_be_the_own_one_casts_no_doubt() {
-        let own = || hook(99_000, "/home/sam/web");
-        let later = || hook(100_010, "/home/sam/b");
-        let other_command = HookLine {
-            command: b"apt install vim".to_vec(),
-            ..later()
-        };
-        let other_user = HookLine {
-            uid: 1001,
-            ..later()
-        };
-        for other in [other_command, other_user] {
-            let hooks = [own(), other];
-            assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
-        }
-        // Written before the own line, when the clocks were an hour ahead.
-        let earlier = hook_in(98_000, 3_600, "/home/sam/a");
-        let hooks = [earlier, own()];
-        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
-    }
-
-    /// "Between the line and the moment that apt then started" takes in that
-    /// second itself, and the order of writing within one second.
-    #[test]
-    fn a_line_written_up_to_the_second_apt_started_overtakes() {
-        let own = || hook(99_000, "/home/sam/web");
-        let upgrade = |time: i64| HookLine {
-            command: b"apt upgrade".to_vec(),
-            ..unzoned(time, "/home/sam/a")
-        };
-        for time in [99_000, 100_000] {
-            let hooks = [own(), upgrade(time)];
-            assert_eq!(folders(&[at(100_000)], &hooks), [None], "{time}");
-        }
-        // Written before the own line, in the same second.
-        let hooks = [upgrade(99_000), own()];
-        assert_eq!(folders(&[at(100_000)], &hooks), [some("/home/sam/web")]);
-    }
-
     #[test]
     fn finds_both_folders_of_a_command_run_twice_in_an_hour() {
-        let hooks = [hook(1_000, "/home/sam/a"), hook(1_600, "/home/sam/b")];
+        let hooks = [
+            hook(1_000, "/home/sam/a"),
+            line_at(1_600, 900, "/home/sam/b"),
+        ];
         assert_eq!(
-            folders(&[at(1_002), at(1_602)], &hooks),
+            folders(&[at(1_002), placed(1_602, 0, 900)], &hooks),
             [some("/home/sam/a"), some("/home/sam/b")]
         );
     }
@@ -1050,7 +1235,7 @@ mod tests {
                 wall: Some(wall),
                 local: Some(7),
             };
-            (clocks, entry(Some(1000), Some("apt install jq")))
+            timed(clocks, entry(Some(1000), Some("apt install jq")))
         };
         let removal = HookLine {
             command: b"apt remove jq".to_vec(),
@@ -1062,7 +1247,9 @@ mod tests {
             removal,
             unzoned(1_773_489_600, "/home/sam/b"),
         ];
-        let entries = [shown(1_773_482_400), shown(1_773_489_600)];
+        let mut second = shown(1_773_489_600);
+        second.entry.position = Some(900);
+        let entries = [shown(1_773_482_400), second];
         for found in match_folders(&entries, &hooks) {
             assert_eq!(found, matched(None, 7, None));
         }
@@ -1078,18 +1265,19 @@ mod tests {
         // Another run has an offset, and the own line has none.
         let hooks = [
             hook_in(1_773_480_600, 7_200, "/home/sam/a"),
-            unzoned(1_773_489_600, "/home/sam/b"),
+            HookLine {
+                position: Some(900),
+                ..unzoned(1_773_489_600, "/home/sam/b")
+            },
         ];
-        assert_eq!(
-            match_folders(&[shown(1_773_489_600)], &hooks),
-            [matched(None, 7, None)]
-        );
+        let mut own = shown(1_773_489_600);
+        own.entry.position = Some(900);
+        assert_eq!(match_folders(&[own], &hooks), [matched(None, 7, None)]);
         // The own line is missing, and the computer moved.
         let hooks = [hook(1_773_482_400, "/home/sam/a")];
-        assert_eq!(
-            match_folders(&[shown(1_773_484_200)], &hooks),
-            [matched(None, 7, None)]
-        );
+        let mut own = shown(1_773_484_200);
+        own.entry.position = Some(900);
+        assert_eq!(match_folders(&[own], &hooks), [matched(None, 7, None)]);
     }
 
     /// Imports one entry and one hook line, made `offset` seconds from UTC.
@@ -1103,7 +1291,10 @@ mod tests {
         let exact = shown.checked_sub(i64::from(offset)).unwrap();
         // The hook runs just before apt takes its Start-Date.
         let written = exact.checked_sub(2).unwrap();
-        let line = hook_in(written, offset, "/home/sam/web");
+        let line = HookLine {
+            position: Some(0),
+            ..hook_in(written, offset, "/home/sam/web")
+        };
         scratch.write("hook.log", line.encode());
         assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
         (store.diary().unwrap().remove(0), exact)
@@ -1135,12 +1326,17 @@ mod tests {
         let (scratch, paths, mut store) = sources();
         let log = logged_entry("2026-11-01  01:30:00", "apt install jq", &["jq"])
             + &logged_entry("2026-11-01  01:20:00", "apt install jq", &["jq"]);
+        let second_place = logged_entry("2026-11-01  01:30:00", "apt install jq", &["jq"]).len();
         scratch.write("apt/history.log", log);
         // 05:30 and then 06:20 in UTC.
         let first = 1_793_511_000;
         let second = 1_793_514_000;
-        let mut lines = hook_in(first - 2, -14_400, "/home/sam/first").encode();
-        lines.extend(hook_in(second - 2, -18_000, "/home/sam/second").encode());
+        let line = |time, offset, place: usize, folder| HookLine {
+            position: u64::try_from(place).ok(),
+            ..hook_in(time, offset, folder)
+        };
+        let mut lines = line(first - 2, -14_400, 0, "/home/sam/first").encode();
+        lines.extend(line(second - 2, -18_000, second_place, "/home/sam/second").encode());
         scratch.write("hook.log", lines);
         assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (2, 0, 0));
         let saved: Vec<(Option<i64>, Option<String>)> = store
@@ -1160,23 +1356,31 @@ mod tests {
 
     #[test]
     fn takes_nothing_from_a_logged_line_without_an_offset() {
-        for version_1 in [true, false] {
-            let (scratch, paths, mut store) = sources();
-            let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
-            let fields = format!("{}\t", time - 2);
-            let rest = "1000\t/home/sam/web\tapt install jq\n";
-            let line = if version_1 {
-                format!("1\t{fields}{rest}")
-            } else {
-                format!("2\t{fields}\t{rest}")
-            };
-            scratch.write("hook.log", line);
-            assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
-            let saved = store.diary().unwrap().remove(0);
-            assert_eq!(saved.folder, None, "{version_1}");
-            assert_eq!(saved.time, Some(time), "{version_1}");
-            assert_eq!(saved.utc_offset, None, "{version_1}");
-        }
+        let (scratch, paths, mut store) = sources();
+        let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
+        let line = format!(
+            "3\t{}\t\t1000\t0\t/home/sam/web\tapt install jq\n",
+            time - 2
+        );
+        scratch.write("hook.log", line);
+        assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
+        let saved = store.diary().unwrap().remove(0);
+        assert_eq!(saved.folder, None);
+        assert_eq!(saved.time, Some(time));
+        assert_eq!(saved.utc_offset, None);
+    }
+
+    #[test]
+    fn counts_the_lines_of_older_hooks_as_damaged() {
+        let (scratch, paths, mut store) = sources();
+        let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
+        let lines = format!(
+            "1\t{time}\t1000\t/home/sam/web\tapt install jq\n\
+             2\t{time}\t0\t1000\t/home/sam/web\tapt install jq\n"
+        );
+        scratch.write("hook.log", lines);
+        assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 2, 0));
+        assert_eq!(store.diary().unwrap()[0].folder, None);
     }
 
     /// The apt entry for one run of sam's.
@@ -1211,7 +1415,13 @@ mod tests {
             .iter()
             .flat_map(|(start, folder)| {
                 let time = store.read_as_utc(start).unwrap().unwrap();
-                let mut line = hook(time, folder);
+                // Each run's entry is where its line says.
+                let place = if start.ends_with("10:00:00") {
+                    0
+                } else {
+                    upgraded_only("2026-03-14  10:00:00").len()
+                };
+                let mut line = line_at(time, u64::try_from(place).unwrap(), folder);
                 line.command = b"apt upgrade".to_vec();
                 line.encode()
             })
@@ -1255,6 +1465,259 @@ mod tests {
                 ("sl", Some(2))
             ]
         );
+    }
+
+    /// Apt's logs as apt writes them, oldest first, and the hook's lines of
+    /// some of their runs.
+    #[derive(Default)]
+    struct Machine {
+        /// What is in each log.
+        logs: Vec<String>,
+        hooks: Vec<u8>,
+    }
+
+    impl Machine {
+        fn new() -> Machine {
+            Machine {
+                logs: vec![String::new()],
+                hooks: Vec::new(),
+            }
+        }
+
+        fn rotate(&mut self) {
+            self.logs.push(String::new());
+        }
+
+        /// The hook of a run of `command` from `folder`, at `time` of 14 March.
+        fn hook(&mut self, store: &Store, time: &str, command: &str, folder: &str) {
+            let time = store
+                .read_as_utc(&format!("2026-03-14 {time}"))
+                .unwrap()
+                .unwrap();
+            let place = self.logs.last().unwrap().len();
+            let line = HookLine {
+                command: command.as_bytes().to_vec(),
+                ..line_at(time, u64::try_from(place).unwrap(), folder)
+            };
+            self.hooks.extend(line.encode());
+        }
+
+        /// The entry that apt then adds, which installs `package`.
+        fn entry(&mut self, time: &str, command: &str, package: &str) {
+            let start = format!("2026-03-14  {time}");
+            let entry = logged_entry(&start, command, &[package]);
+            self.logs.last_mut().unwrap().push_str(&entry);
+        }
+
+        fn run(&mut self, store: &Store, time: &str, command: &str, folder: &str, package: &str) {
+            self.hook(store, time, command, folder);
+            self.entry(time, command, package);
+        }
+
+        /// Imports the files and gives each package and its folder.
+        fn import(
+            &self,
+            scratch: &Scratch,
+            paths: &Paths,
+            store: &mut Store,
+        ) -> Vec<(String, Option<String>)> {
+            for (age, log) in self.logs.iter().rev().enumerate() {
+                let name = if age == 0 {
+                    "apt/history.log".to_string()
+                } else {
+                    format!("apt/history.log.{age}")
+                };
+                scratch.write(&name, log);
+            }
+            scratch.write("hook.log", &self.hooks);
+            refresh(store, paths).unwrap();
+            let mut found: Vec<(String, Option<String>)> = store
+                .diary()
+                .unwrap()
+                .into_iter()
+                .map(|install| (install.package, install.folder))
+                .collect();
+            found.sort();
+            found
+        }
+    }
+
+    fn found(rows: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        rows.iter()
+            .map(|&(package, folder)| (package.to_string(), folder.map(str::to_string)))
+            .collect()
+    }
+
+    const WEB: Option<&str> = Some("/home/sam/web");
+    const API: Option<&str> = Some("/home/sam/api");
+
+    /// Two runs in one second: both were right before there were quick runs, but
+    /// one was unknown.
+    #[test]
+    fn gives_runs_in_one_second_their_own_folders_beside_another_command() {
+        let (scratch, paths, mut store) = sources();
+        let mut machine = Machine::new();
+        machine.run(&store, "10:20:30", "apt install jq", "/home/sam/web", "jq");
+        machine.run(&store, "10:20:30", "apt install sl", "/home/sam/api", "sl");
+        assert_eq!(
+            machine.import(&scratch, &paths, &mut store),
+            found(&[("jq", WEB), ("sl", API)])
+        );
+    }
+
+    /// One was given the other's folder.
+    #[test]
+    fn gives_one_command_run_twice_in_a_second_no_wrong_folder() {
+        let (scratch, paths, mut store) = sources();
+        let mut machine = Machine::new();
+        machine.run(&store, "10:20:30", "apt install jq", "/home/sam/web", "jq");
+        machine.run(&store, "10:20:30", "apt install jq", "/home/sam/api", "sl");
+        assert_eq!(
+            machine.import(&scratch, &paths, &mut store),
+            found(&[("jq", WEB), ("sl", API)])
+        );
+        // A second import adds nothing.
+        assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (0, 0, 0));
+    }
+
+    /// Both logs have an entry at 0, each with a line of its own second, so
+    /// those two are unknown. The others are not.
+    #[test]
+    fn finds_the_folders_on_both_sides_of_a_new_log() {
+        let (scratch, paths, mut store) = sources();
+        let mut machine = Machine::new();
+        machine.run(&store, "10:00:00", "apt install jq", "/home/sam/web", "jq");
+        machine.run(&store, "10:10:00", "apt install sl", "/home/sam/web", "sl");
+        machine.rotate();
+        machine.run(
+            &store,
+            "11:00:00",
+            "apt install jq",
+            "/home/sam/api",
+            "tree",
+        );
+        machine.run(
+            &store,
+            "11:10:00",
+            "apt install jq",
+            "/home/sam/api",
+            "curl",
+        );
+        assert_eq!(
+            machine.import(&scratch, &paths, &mut store),
+            found(&[("curl", API), ("jq", None), ("sl", WEB), ("tree", None)])
+        );
+    }
+
+    /// The first entries of two logs are at one place. Less than two days apart,
+    /// the older one could be either run's, and the newer one has two lines.
+    #[test]
+    fn gives_no_wrong_folder_to_the_first_entries_of_two_logs() {
+        // The same command, another one, and unattended upgrades, which have no
+        // line.
+        for (second, has_a_line) in [
+            ("apt install jq", true),
+            ("apt install sl", true),
+            ("/usr/bin/unattended-upgrade", false),
+        ] {
+            let (scratch, paths, mut store) = sources();
+            let mut machine = Machine::new();
+            machine.run(&store, "10:00:00", "apt install jq", "/home/sam/web", "jq");
+            machine.rotate();
+            if has_a_line {
+                machine.hook(&store, "10:05:00", second, "/home/sam/api");
+            }
+            machine.entry("10:05:00", second, "sl");
+            assert_eq!(
+                machine.import(&scratch, &paths, &mut store),
+                found(&[("jq", None), ("sl", None)]),
+                "{second}"
+            );
+        }
+    }
+
+    #[test]
+    fn gives_a_stopped_runs_line_to_no_run_whose_own_lacks_a_fact() {
+        for lacking in ["", "\t0\t"] {
+            let (scratch, paths, mut store) = sources();
+            let mut machine = Machine::new();
+            machine.hook(&store, "10:00:00", "apt install jq", "/home/sam/web");
+            let time = store.read_as_utc("2026-03-14 10:01:00").unwrap().unwrap();
+            let line = if lacking.is_empty() {
+                // No position.
+                format!("3\t{time}\t0\t1000\t\t/home/sam/api\tapt install jq\n")
+            } else {
+                format!("3\t{time}\t\t1000\t0\t/home/sam/api\tapt install jq\n")
+            };
+            machine.hooks.extend_from_slice(line.as_bytes());
+            machine.entry("10:01:00", "apt install jq", "jq");
+            assert_eq!(
+                machine.import(&scratch, &paths, &mut store),
+                found(&[("jq", None)])
+            );
+        }
+    }
+
+    /// Aptitude writes no command.
+    #[test]
+    fn gives_no_folder_to_an_entry_without_a_command() {
+        let (scratch, paths, mut store) = sources();
+        let mut machine = Machine::new();
+        machine.hook(&store, "10:00:00", "aptitude install jq", "/home/sam/web");
+        machine.logs[0].push_str(
+            "\nStart-Date: 2026-03-14  10:00:00\nInstall: jq:amd64 (1.0-1)\n\
+             End-Date: 2026-03-14  10:00:01\n",
+        );
+        assert_eq!(
+            machine.import(&scratch, &paths, &mut store),
+            found(&[("jq", None)])
+        );
+    }
+
+    /// Text that is not UTF-8 becomes longer when read, and must not move what
+    /// comes after it.
+    #[test]
+    fn finds_the_folder_after_bytes_that_are_not_utf8() {
+        let (scratch, paths, mut store) = sources();
+        let before =
+            b"\nStart-Date: 2026-03-14  09:00:00\nCommandline: apt install ./\xff\xfe.deb\n\
+                       Install: odd:amd64 (1)\n";
+        let time = store.read_as_utc("2026-03-14 10:20:30").unwrap().unwrap();
+        let place = u64::try_from(before.len()).unwrap();
+        let log = [&before[..], jq().as_bytes()].concat();
+        scratch.write("apt/history.log", log);
+        scratch.write("hook.log", line_at(time, place, "/home/sam/web").encode());
+        refresh(&mut store, &paths).unwrap();
+        assert_eq!(
+            store.history("jq").unwrap()[0].folder,
+            some("/home/sam/web")
+        );
+    }
+
+    /// While logrotate compresses a log, both files are there, one half written.
+    #[test]
+    fn reads_a_log_that_is_being_compressed_once() {
+        let (scratch, paths, mut store) = sources();
+        scratch.write("apt/history.log", "");
+        scratch.write("apt/history.log.1", jq());
+        scratch.write("apt/history.log.1.gz", b"\x1f\x8b\x08");
+        scratch.write("hook.log", jq_line(&store));
+        assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
+        assert_eq!(store.diary().unwrap()[0].folder, some("/home/sam/web"));
+    }
+
+    /// And the plain one can go between the listing and the reading.
+    #[test]
+    fn reads_the_compressed_log_if_the_plain_one_has_gone() {
+        let scratch = Scratch::new();
+        gzip(&scratch, "history.log.1", &jq());
+        let plain = scratch.path().join("history.log.1");
+        assert_eq!(read_log(&plain).unwrap(), jq().into_bytes());
+        // With neither, the error names the log that was looked for.
+        let gone = scratch.path().join("history.log.2");
+        let error = read_log(&gone).unwrap_err().to_string();
+        assert!(error.contains("history.log.2"), "{error}");
+        assert!(!error.contains(".gz"), "{error}");
     }
 
     fn jq() -> String {
@@ -1306,7 +1769,7 @@ mod tests {
     /// The hook line for `jq`, at the time this computer gives apt's entry.
     fn jq_line(store: &Store) -> Vec<u8> {
         let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
-        hook(time, "/home/sam/web").encode()
+        line_at(time, 0, "/home/sam/web").encode()
     }
 
     #[test]
@@ -1387,11 +1850,14 @@ mod tests {
         assert_eq!(store.diary().unwrap(), before);
     }
 
+    /// A copy of a log in its older name. From the entry's own second, the line
+    /// could be either one's, as at the start of any two logs.
     #[test]
     fn keeps_the_folder_of_an_entry_that_is_in_two_logs() {
         let (scratch, paths, mut store) = sources();
         scratch.write("apt/history.log.1", jq());
-        scratch.write("hook.log", jq_line(&store));
+        let time = store.to_epoch("2026-03-14 10:20:30").unwrap().unwrap();
+        scratch.write("hook.log", line_at(time - 1, 0, "/home/sam/web").encode());
         assert_eq!(counts(&refresh(&mut store, &paths).unwrap()), (1, 0, 0));
         assert_eq!(store.diary().unwrap()[0].folder, some("/home/sam/web"));
     }
@@ -1645,7 +2111,11 @@ mod tests {
 
         // 10:20:30 at +05:30 is 04:50:30 in UTC.
         let exact = 1_773_463_830;
-        let line = hook_in(1_773_463_828, 19_800, "/home/sam/web").encode();
+        let line = HookLine {
+            position: Some(0),
+            ..hook_in(1_773_463_828, 19_800, "/home/sam/web")
+        }
+        .encode();
         scratch.write("hook.log", line);
         import_under(BERLIN, name, &scratch, 0);
         let known = (Some(exact), Some(19_800), some("/home/sam/web"));
@@ -1656,5 +2126,508 @@ mod tests {
         import_under(NEW_YORK, name, &scratch, 0);
         import_under("UTC0", name, &scratch, 0);
         assert_eq!(saved(), known);
+    }
+
+    /// Random histories of one computer, in which what is true is known. The
+    /// logs are looked at after every single event, in two ways: saving each
+    /// time, where a saved folder is never replaced, and with nothing saved, as
+    /// in a first import.
+    mod histories {
+        use std::collections::BTreeMap;
+        use std::fmt::Write as _;
+
+        use hook::HookLine;
+
+        use super::super::{Clocks, Matched, Paths, Timed, match_folders, refresh};
+        use crate::apt_log::Entry;
+        use crate::random::Random;
+        use crate::scratch::Scratch;
+        use crate::store::Store;
+
+        /// What can happen, each with its chance in percent.
+        #[derive(Clone, Copy, Default)]
+        struct Chances {
+            /// A run that is stopped between its hook and apt's entry.
+            stopped: usize,
+            /// A new log between two runs, and between a hook and its entry.
+            new_log: usize,
+            new_log_in_a_run: usize,
+            /// Runs of other programs, which have no line.
+            other_programs: usize,
+            failed_hook: usize,
+            clock_back: usize,
+            clock_back_in_a_run: usize,
+            no_offset: usize,
+            no_position: usize,
+            /// The zone or summer time changes.
+            zone: usize,
+        }
+
+        struct Ran {
+            log: usize,
+            position: u64,
+            wall: i64,
+            command: Option<&'static str>,
+            /// The run of this computer's hook that it was, which installed a
+            /// package. `None` for another program.
+            run: Option<usize>,
+        }
+
+        #[derive(Default)]
+        struct World {
+            entries: Vec<Ran>,
+            lines: Vec<HookLine>,
+            logs: usize,
+        }
+
+        const COMMANDS: [&str; 3] = ["apt install jq", "apt install sl", "apt install tree"];
+
+        /// 1 January 2026, in seconds since 1970.
+        const NEW_YEAR: i64 = 1_767_225_600;
+
+        fn folder_of(run: usize) -> String {
+            format!("/run/{run}")
+        }
+
+        /// What apt writes for a clock reading in the first months of 2026.
+        fn date(wall: i64) -> String {
+            let since = wall.saturating_sub(NEW_YEAR);
+            let (mut day, mut month) = (since.div_euclid(86_400), 1_u32);
+            for length in [31, 28, 31, 30] {
+                if day < length {
+                    break;
+                }
+                day = day.saturating_sub(length);
+                month = month.saturating_add(1);
+            }
+            let second = since.rem_euclid(86_400);
+            format!(
+                "2026-{month:02}-{:02}  {:02}:{:02}:{:02}",
+                day.saturating_add(1),
+                second / 3_600,
+                second / 60 % 60,
+                second % 60
+            )
+        }
+
+        fn entry_text(ran: &Ran) -> String {
+            let mut text = format!("\nStart-Date: {}\n", date(ran.wall));
+            if let Some(command) = ran.command {
+                writeln!(text, "Commandline: {command}").unwrap();
+            }
+            let package = ran.run.map_or("other".to_string(), |run| format!("p{run}"));
+            writeln!(
+                text,
+                "Requested-By: sam (1000)\nInstall: {package}:amd64 (1.0-1)\nEnd-Date: {}",
+                date(ran.wall)
+            )
+            .unwrap();
+            text
+        }
+
+        fn pick<T: Copy>(random: &mut Random, from: &[T]) -> T {
+            from[random.below(from.len())]
+        }
+
+        fn chance(random: &mut Random, percent: usize) -> bool {
+            random.below(100) < percent
+        }
+
+        /// How long passes, in thousandths of a second: between two runs, and
+        /// between a hook and apt's entry. In the first of each pair, runs
+        /// follow each other quickly.
+        const BETWEEN: [&[i64]; 2] = [
+            &[10, 50, 200, 400, 800],
+            &[
+                300,
+                1_000,
+                3_000,
+                60_000,
+                1_900_000,
+                4_000_000,
+                90_000_000,
+                170_000_000,
+                300_000_000,
+            ],
+        ];
+        const WITHIN: [&[i64]; 2] = [
+            &[10, 50, 200, 400],
+            &[
+                100,
+                500,
+                2_000,
+                1_860_000,
+                4_000_000,
+                40_000_000,
+                100_000_000,
+            ],
+        ];
+
+        /// The computer as a history goes on. Times are in thousandths of a
+        /// second.
+        struct Computer {
+            world: World,
+            /// The true time, and how far off the clock has been set.
+            now: i64,
+            step: i64,
+            offset: i32,
+            /// The size of the newest log.
+            position: u64,
+        }
+
+        impl Computer {
+            /// What the clock shows in UTC, in whole seconds.
+            fn utc(&self) -> i64 {
+                self.now.saturating_add(self.step).div_euclid(1_000)
+            }
+
+            fn pass(&mut self, random: &mut Random, lengths: &[i64]) {
+                self.now = self.now.saturating_add(pick(random, lengths));
+            }
+
+            fn new_log(&mut self) {
+                self.world.logs = self.world.logs.saturating_add(1);
+                self.position = 0;
+            }
+
+            fn set_back(&mut self, random: &mut Random, lengths: &[i64]) {
+                self.step = self.step.saturating_sub(pick(random, lengths));
+            }
+
+            /// Apt adds an entry.
+            fn add(&mut self, command: Option<&'static str>, run: Option<usize>) {
+                let ran = Ran {
+                    log: self.world.logs,
+                    position: self.position,
+                    wall: self.utc().saturating_add(i64::from(self.offset)),
+                    command,
+                    run,
+                };
+                let length = u64::try_from(entry_text(&ran).len()).unwrap();
+                self.position = self.position.saturating_add(length);
+                self.world.entries.push(ran);
+            }
+
+            /// The hook writes its line, if it does not fail.
+            fn hook(&mut self, random: &mut Random, chances: Chances, run: usize, command: &str) {
+                if chance(random, chances.failed_hook) {
+                    return;
+                }
+                let no_position = chance(random, chances.no_position);
+                let no_offset = chance(random, chances.no_offset);
+                self.world.lines.push(HookLine {
+                    time: self.utc(),
+                    offset: (!no_offset).then_some(self.offset),
+                    uid: 1000,
+                    position: (!no_position).then_some(self.position),
+                    folder: folder_of(run).into_bytes(),
+                    command: command.as_bytes().to_vec(),
+                });
+            }
+        }
+
+        /// Makes a history and calls `look` after each event.
+        fn history(random: &mut Random, chances: Chances, mut look: impl FnMut(&World)) -> World {
+            let commands = pick(random, &[1, 1, 2, 3]);
+            let mut computer = Computer {
+                world: World::default(),
+                now: NEW_YEAR.saturating_add(1_000_000).saturating_mul(1_000),
+                step: 0,
+                offset: pick(random, &[0, 0, -34_200, 20_700]),
+                position: 0,
+            };
+            let slow = usize::from(!chance(random, 60));
+            for run in 0..random.below(6).saturating_add(2) {
+                computer.pass(random, BETWEEN[slow]);
+                if chance(random, chances.new_log) {
+                    computer.new_log();
+                }
+                if chance(random, chances.clock_back) {
+                    computer.set_back(random, &[300, 1_000, 3_000, 60_000, 3_600_000]);
+                }
+                if chance(random, chances.zone) {
+                    let change = pick(random, &[-3_600, 3_600]);
+                    computer.offset = computer.offset.saturating_add(change);
+                }
+                if chance(random, chances.other_programs) {
+                    computer.add(pick(random, &[None, Some("apt install other")]), None);
+                    computer.pass(random, &[50, 300, 2_000]);
+                }
+                let command = COMMANDS[random.below(commands)];
+                computer.hook(random, chances, run, command);
+                look(&computer.world);
+                if chance(random, chances.stopped) {
+                    continue;
+                }
+                computer.pass(random, WITHIN[slow]);
+                if chance(random, chances.clock_back_in_a_run) {
+                    computer.set_back(random, &[300, 1_000, 3_000, 60_000]);
+                }
+                if chance(random, chances.new_log_in_a_run) {
+                    computer.new_log();
+                }
+                computer.add(Some(command), Some(run));
+                look(&computer.world);
+                computer.pass(random, &[10, 50, 200]);
+            }
+            computer.world
+        }
+
+        fn matched(world: &World) -> Vec<Matched> {
+            let entries: Vec<Timed> = world
+                .entries
+                .iter()
+                .map(|ran| Timed {
+                    log: ran.log,
+                    clocks: Clocks {
+                        wall: Some(ran.wall),
+                        local: Some(ran.wall),
+                    },
+                    entry: Entry {
+                        start_local: String::new(),
+                        command: ran.command.map(str::to_string),
+                        uid: Some(1000),
+                        position: Some(ran.position),
+                        installed: Vec::new(),
+                    },
+                })
+                .collect();
+            match_folders(&entries, &world.lines)
+        }
+
+        #[derive(Debug, Default)]
+        struct Count {
+            installs: usize,
+            /// Installs whose folder was saved.
+            found: usize,
+            saved_wrong: usize,
+            /// Wrong among the answers of every look with nothing saved.
+            fresh_wrong: usize,
+        }
+
+        fn is_wrong(ran: &Ran, folder: &str) -> bool {
+            ran.run.map(folder_of).as_deref() != Some(folder)
+        }
+
+        fn count(seed: u64, histories: u32, chances: Chances) -> Count {
+            let mut random = Random(seed);
+            let mut count = Count::default();
+            for _ in 0..histories {
+                let mut saved: BTreeMap<usize, String> = BTreeMap::new();
+                let world = history(&mut random, chances, |world| {
+                    for (number, found) in matched(world).into_iter().enumerate() {
+                        if let Some(folder) = found.folder {
+                            let wrong = is_wrong(&world.entries[number], &folder);
+                            count.fresh_wrong =
+                                count.fresh_wrong.saturating_add(usize::from(wrong));
+                            saved.entry(number).or_insert(folder);
+                        }
+                    }
+                });
+                for (number, ran) in world.entries.iter().enumerate() {
+                    count.installs = count
+                        .installs
+                        .saturating_add(usize::from(ran.run.is_some()));
+                    if let Some(folder) = saved.get(&number) {
+                        let wrong = is_wrong(ran, folder);
+                        count.saved_wrong = count.saved_wrong.saturating_add(usize::from(wrong));
+                        count.found = count.found.saturating_add(usize::from(!wrong));
+                    }
+                }
+            }
+            count
+        }
+
+        const SEED: u64 = 0x5eed_1234_abcd_0004;
+        const HISTORIES: u32 = 500;
+
+        /// No wrong folder, and at least `found` percent of the installs with
+        /// their folder, so that a matcher that finds nothing fails.
+        fn never_wrong(kinds: &[(&str, Chances, usize)]) {
+            for &(kind, chances, found) in kinds {
+                let count = count(SEED, HISTORIES, chances);
+                assert_eq!(
+                    (count.saved_wrong, count.fresh_wrong),
+                    (0, 0),
+                    "{kind}, seed {SEED:#x}: {count:?}"
+                );
+                assert!(
+                    count.found.saturating_mul(100) >= count.installs.saturating_mul(found),
+                    "{kind}, seed {SEED:#x}: {count:?}"
+                );
+            }
+        }
+
+        fn normal() -> Chances {
+            Chances::default()
+        }
+
+        fn stopped() -> Chances {
+            Chances {
+                stopped: 30,
+                ..normal()
+            }
+        }
+
+        fn new_logs() -> Chances {
+            Chances {
+                new_log: 30,
+                ..normal()
+            }
+        }
+
+        #[test]
+        fn what_happens_normally_never_gives_a_wrong_folder() {
+            let both = Chances {
+                new_log: 30,
+                ..stopped()
+            };
+            never_wrong(&[
+                ("nothing special", normal(), 99),
+                ("stopped runs", stopped(), 88),
+                ("new logs", new_logs(), 78),
+                ("stopped runs and new logs", both, 68),
+                (
+                    "both, and other programs",
+                    Chances {
+                        other_programs: 30,
+                        ..both
+                    },
+                    75,
+                ),
+            ]);
+        }
+
+        #[test]
+        fn these_single_faults_never_give_a_wrong_folder() {
+            never_wrong(&[
+                (
+                    "clock back between runs",
+                    Chances {
+                        clock_back: 30,
+                        ..normal()
+                    },
+                    99,
+                ),
+                (
+                    "clock back during a run",
+                    Chances {
+                        clock_back_in_a_run: 30,
+                        ..normal()
+                    },
+                    78,
+                ),
+                (
+                    "no offset",
+                    Chances {
+                        no_offset: 30,
+                        new_log: 30,
+                        ..stopped()
+                    },
+                    40,
+                ),
+                (
+                    "no position",
+                    Chances {
+                        no_position: 30,
+                        new_log: 30,
+                        ..stopped()
+                    },
+                    30,
+                ),
+                (
+                    "zone changes",
+                    Chances {
+                        zone: 30,
+                        ..stopped()
+                    },
+                    88,
+                ),
+                (
+                    "a new log during a run",
+                    Chances {
+                        new_log_in_a_run: 20,
+                        ..stopped()
+                    },
+                    70,
+                ),
+                (
+                    "stopped runs, and the clock back between them",
+                    Chances {
+                        clock_back: 30,
+                        ..stopped()
+                    },
+                    88,
+                ),
+            ]);
+        }
+
+        /// The same histories as files, which apt would write, through the
+        /// parser, the import and the database.
+        #[test]
+        fn written_logs_save_no_wrong_folder() {
+            let chances = Chances {
+                new_log: 30,
+                other_programs: 30,
+                ..stopped()
+            };
+            let mut random = Random(SEED);
+            let (mut installs, mut found) = (0_usize, 0_usize);
+            for number in 0..30 {
+                let scratch = Scratch::new();
+                let paths = Paths {
+                    apt_logs: scratch.path().join("apt"),
+                    hook_log: scratch.path().join("hook.log"),
+                    bash_history: scratch.path().join("bash_history"),
+                    database: scratch.path().join("why.db"),
+                };
+                let mut kept = Store::open(&paths.database).unwrap();
+                let mut look = 0_u32;
+                let world = history(&mut random, chances, |world| {
+                    write_files(&scratch, world);
+                    look = look.saturating_add(1);
+                    let fresh = scratch.path().join(format!("fresh-{look}.db"));
+                    let mut fresh = Store::open(&fresh).unwrap();
+                    for store in [&mut kept, &mut fresh] {
+                        assert_eq!(refresh(store, &paths).unwrap().skipped, 0);
+                        for row in store.diary().unwrap() {
+                            let right = row.package.replace('p', "/run/");
+                            assert!(
+                                row.folder.is_none() || row.folder == Some(right),
+                                "history {number}, seed {SEED:#x}: {row:?}"
+                            );
+                        }
+                    }
+                });
+                installs = installs
+                    .saturating_add(world.entries.iter().filter(|r| r.run.is_some()).count());
+                let rows = kept.diary().unwrap();
+                found =
+                    found.saturating_add(rows.iter().filter(|row| row.folder.is_some()).count());
+            }
+            assert!(
+                found.saturating_mul(100) >= installs.saturating_mul(60),
+                "{found} of {installs}"
+            );
+        }
+
+        fn write_files(scratch: &Scratch, world: &World) {
+            let mut logs = vec![String::new(); world.logs.saturating_add(1)];
+            for ran in &world.entries {
+                let log = &mut logs[ran.log];
+                assert_eq!(u64::try_from(log.len()).unwrap(), ran.position);
+                log.push_str(&entry_text(ran));
+            }
+            for (age, log) in logs.iter().rev().enumerate() {
+                let name = if age == 0 {
+                    "apt/history.log".to_string()
+                } else {
+                    format!("apt/history.log.{age}")
+                };
+                scratch.write(&name, log);
+            }
+            let lines: Vec<u8> = world.lines.iter().flat_map(HookLine::encode).collect();
+            scratch.write("hook.log", lines);
+        }
     }
 }

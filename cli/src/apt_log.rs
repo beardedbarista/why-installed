@@ -1,5 +1,7 @@
 //! Reads apt's history log.
 
+use std::borrow::Cow;
+
 /// The fields apt writes in an entry.
 const FIELDS: &[&str] = &[
     "Start-Date",
@@ -17,6 +19,22 @@ const FIELDS: &[&str] = &[
     "End-Date",
 ];
 
+/// What an entry says it did to packages. Apt writes at least one of these, or
+/// the end.
+const ENOUGH: &[&str] = &[
+    "Install",
+    "Reinstall",
+    "Upgrade",
+    "Downgrade",
+    "Remove",
+    "Purge",
+    "Disappeared",
+    "End-Date",
+];
+
+/// The name of the first field of every entry.
+const FIRST: &[u8] = b"Start-Date:";
+
 /// One package that an entry says was installed.
 #[derive(Debug, PartialEq)]
 pub struct Installed {
@@ -27,16 +45,36 @@ pub struct Installed {
     pub automatic: bool,
 }
 
-/// One run of apt.
-#[derive(Debug, PartialEq)]
+/// One run of apt. Two are equal if they say the same, wherever they stand.
+#[derive(Debug)]
 pub struct Entry {
     /// Local time, as `2026-03-14 10:20:30`.
     pub start_local: String,
     pub command: Option<String>,
     /// The user who asked, if apt recorded one.
     pub uid: Option<u32>,
+    /// The size of the log in bytes when apt began to write this entry: the
+    /// place of the line break before its first line. `None` if there is none.
+    pub position: Option<u64>,
     /// Empty if it only upgraded, removed or reinstalled.
     pub installed: Vec<Installed>,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Entry) -> bool {
+        // Named one by one, so that a new field is not left out by accident.
+        let Entry {
+            start_local,
+            command,
+            uid,
+            position: _,
+            installed,
+        } = self;
+        *start_local == other.start_local
+            && *command == other.command
+            && *uid == other.uid
+            && *installed == other.installed
+    }
 }
 
 /// What a log held.
@@ -53,17 +91,12 @@ struct Damaged;
 /// Reads a whole history log. Bytes that are not UTF-8 become U+FFFD.
 #[must_use]
 pub fn parse(text: &[u8]) -> Parsed {
-    let text = String::from_utf8_lossy(text);
-    let lines: Vec<&str> = text.lines().collect();
     let mut parsed = Parsed {
         entries: Vec::new(),
         skipped: 0,
     };
-    for block in lines.split(|line| line.is_empty()) {
-        if block.is_empty() {
-            continue;
-        }
-        match entry(block) {
+    for block in blocks(text) {
+        match entry(&block) {
             Ok(entry) => parsed.entries.push(entry),
             Err(Damaged) => parsed.skipped = parsed.skipped.saturating_add(1),
         }
@@ -71,10 +104,48 @@ pub fn parse(text: &[u8]) -> Parsed {
     parsed
 }
 
+/// The lines of one entry, or of something that is not one.
+struct Block<'a> {
+    /// The place in the log, in bytes, of the line break before its first line.
+    before: Option<usize>,
+    lines: Vec<Cow<'a, str>>,
+}
+
+/// Cuts a log at its blank lines, and before each line that begins an entry. An
+/// entry that was never finished has no blank line after it.
+fn blocks(text: &[u8]) -> Vec<Block<'_>> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut open = false;
+    // Where the line begins, counted in the bytes of the file.
+    let mut at: usize = 0;
+    for raw in text.split_inclusive(|&byte| byte == b'\n') {
+        let line = raw
+            .strip_suffix(b"\n")
+            .map_or(raw, |line| line.strip_suffix(b"\r").unwrap_or(line));
+        let first = line.starts_with(FIRST);
+        if line.is_empty() {
+            open = false;
+        } else {
+            if first || !open {
+                blocks.push(Block {
+                    before: at.checked_sub(1),
+                    lines: Vec::new(),
+                });
+                open = true;
+            }
+            if let Some(block) = blocks.last_mut() {
+                block.lines.push(String::from_utf8_lossy(line));
+            }
+        }
+        at = at.saturating_add(raw.len());
+    }
+    blocks
+}
+
 /// Reads the lines of one entry.
-fn entry(lines: &[&str]) -> Result<Entry, Damaged> {
+fn entry(block: &Block) -> Result<Entry, Damaged> {
     let mut fields: Vec<(&str, &str)> = Vec::new();
-    for &line in lines {
+    for line in &block.lines {
         let field = line
             .split_once(": ")
             .filter(|(name, _)| FIELDS.contains(name));
@@ -84,6 +155,9 @@ fn entry(lines: &[&str]) -> Result<Entry, Damaged> {
             }
             fields.push((name, value));
         }
+    }
+    if !fields.iter().any(|(name, _)| ENOUGH.contains(name)) {
+        return Err(Damaged);
     }
     let value = |wanted: &str| {
         fields
@@ -102,6 +176,9 @@ fn entry(lines: &[&str]) -> Result<Entry, Damaged> {
             .filter(|command| !command.is_empty())
             .map(str::to_string),
         uid: value("Requested-By").and_then(uid),
+        // Stray text before an entry is a block of its own, so an entry's first
+        // line is its `Start-Date`.
+        position: block.before.and_then(|before| u64::try_from(before).ok()),
         installed,
     })
 }
@@ -185,6 +262,7 @@ End-Date: 2026-03-14  10:20:43
                 start_local: "2026-03-14 10:20:30".to_string(),
                 command: Some("apt install terraform".to_string()),
                 uid: Some(1000),
+                position: None,
                 installed: vec![
                     installed("terraform", "1.16.1-1", false),
                     installed("libexample", "2.0+dfsg-1", true),
@@ -263,6 +341,7 @@ End-Date: 2026-03-14  10:20:43
                     start_local: "2026-03-14 10:20:30".to_string(),
                     command: Some("apt upgrade".to_string()),
                     uid: Some(1000),
+                    position: None,
                     installed: Vec::new(),
                 },
                 "{did}"
@@ -317,7 +396,6 @@ End-Date: 2026-03-14  10:20:43
                 .map(|bad| format!("{date}Install: {bad}\n")),
         );
         cases.extend([
-            format!("{date}{date}{install}"),
             format!("{date}{install}{install}"),
             format!("{date}Commandline: a\nCommandline: b\n{install}"),
             format!("{date}Upgrade: a:amd64 (1, 2)\nUpgrade: b:amd64 (1, 2)\n"),
@@ -326,6 +404,122 @@ End-Date: 2026-03-14  10:20:43
             let parsed = parse(case.as_bytes());
             assert_eq!((parsed.entries.len(), parsed.skipped), (0, 1), "{case:?}");
         }
+    }
+
+    fn positions(text: &[u8]) -> Vec<Option<u64>> {
+        parse(text)
+            .entries
+            .iter()
+            .map(|entry| entry.position)
+            .collect()
+    }
+
+    /// As apt writes it: a blank line and then the entry. The position is the
+    /// size of the log before that.
+    fn written(before: &[u8]) -> Vec<u8> {
+        [before, b"\n", ENTRY.as_bytes()].concat()
+    }
+
+    #[test]
+    fn gives_each_entry_the_size_of_the_log_before_it() {
+        let first = written(b"");
+        let second = written(&first);
+        let third = written(&second);
+        let size = |log: &[u8]| Some(u64::try_from(log.len()).unwrap());
+        assert_eq!(positions(&third), [Some(0), size(&first), size(&second)]);
+        // Without a line break before it, an entry has no position.
+        assert_eq!(positions(ENTRY.as_bytes()), [None]);
+    }
+
+    /// The bytes of the file count, not those of the text read from it.
+    #[test]
+    fn counts_the_position_in_raw_bytes() {
+        let odd = b"\nStart-Date: 2026-03-14  10:20:30\r\nCommandline: \xff\xfe\xc3\r\n\
+                    Install: hello:amd64 (1)\r\n";
+        let log = written(odd);
+        let size = u64::try_from(odd.len()).unwrap();
+        assert_eq!(positions(&log), [Some(0), Some(size)]);
+        let crlf = ENTRY.replace('\n', "\r\n");
+        let log = format!("\r\n{crlf}\r\n{crlf}");
+        // The line break is the one byte just before `Start-Date`.
+        let second = u64::try_from(2 + crlf.len() + 1).unwrap();
+        assert_eq!(positions(log.as_bytes()), [Some(1), Some(second)]);
+    }
+
+    /// Apt can be stopped, or the disk full, at any byte of an entry. The next
+    /// one begins with a line break wherever that left the file.
+    #[test]
+    fn finds_the_entry_after_one_that_was_cut_at_any_byte() {
+        let whole = written(b"");
+        for length in 0..=whole.len() {
+            let before = whole.get(..length).unwrap();
+            let parsed = parse(&written(before));
+            let last = parsed.entries.last().unwrap();
+            assert_eq!(
+                (last.position, last.installed.len()),
+                (Some(u64::try_from(length).unwrap()), 2),
+                "cut at {length}"
+            );
+            // What was cut off is an entry, or damage, and never part of the
+            // next one.
+            assert!(
+                parsed.entries.len() + parsed.skipped <= 2,
+                "cut at {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn ends_an_entry_where_the_next_one_starts() {
+        let date = "Start-Date: 2026-03-14  10:20:30\n";
+        let cut = format!("\n{date}Commandline: apt install lost\n");
+        let log = written(cut.as_bytes());
+        let parsed = parse(&log);
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(
+            parsed.entries[0].position,
+            Some(u64::try_from(cut.len()).unwrap())
+        );
+    }
+
+    #[test]
+    fn counts_an_entry_with_neither_packages_nor_an_end_as_damaged() {
+        let date = "Start-Date: 2026-03-14  10:20:30\nCommandline: apt upgrade\n";
+        assert_eq!(parse(date.as_bytes()).skipped, 1);
+        for enough in [
+            "End-Date: 2026-03-14  10:20:30",
+            "Install: a:amd64 (1)",
+            "Reinstall: a:amd64 (1)",
+            "Upgrade: a:amd64 (1, 2)",
+            "Downgrade: a:amd64 (2, 1)",
+            "Remove: a:amd64 (1)",
+            "Purge: a:amd64 (1)",
+            "Disappeared: a:amd64 (1)",
+        ] {
+            let parsed = parse(format!("{date}{enough}\n").as_bytes());
+            assert_eq!((parsed.entries.len(), parsed.skipped), (1, 0), "{enough}");
+        }
+    }
+
+    /// Stray text is damage of its own, and takes nothing from the entry after
+    /// it.
+    #[test]
+    fn keeps_stray_text_apart_from_the_next_entry() {
+        let parsed = parse(format!("stray text\n{ENTRY}").as_bytes());
+        assert_eq!((parsed.entries.len(), parsed.skipped), (1, 1));
+        assert_eq!(parsed.entries[0].position, Some(10));
+    }
+
+    #[test]
+    fn reads_an_entry_longer_than_a_page() {
+        let list = vec!["a:amd64 (1)"; 500].join(", ");
+        let log = format!("\nStart-Date: 2026-03-14  10:20:30\nInstall: {list}\n\n{ENTRY}");
+        assert!(log.len() > 4_096);
+        let parsed = parse(log.as_bytes());
+        assert_eq!(parsed.entries[0].installed.len(), 500);
+        let second = u64::try_from(log.len() - ENTRY.len() - 1).unwrap();
+        assert_eq!(parsed.entries[1].position, Some(second));
     }
 
     #[test]

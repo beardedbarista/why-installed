@@ -12,7 +12,7 @@ impl Random {
     }
 
     /// A number from 0 up to `limit`, or 0 if `limit` is 0.
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         let value = usize::try_from(self.next() >> 32).unwrap();
         value.checked_rem(limit).unwrap_or(0)
     }
