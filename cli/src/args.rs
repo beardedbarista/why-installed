@@ -28,8 +28,12 @@ pub enum Command {
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Error> {
     let args: Vec<OsString> = args.collect();
     let words: Vec<Option<&str>> = args.iter().map(|arg| arg.to_str()).collect();
-    // A package name is never empty and never starts like an option.
-    let named = |name: &str| !name.is_empty() && !name.starts_with('-');
+    // A package name is never empty and never starts like an option. It may
+    // have one architecture after a colon, which is not empty either.
+    let named = |word: &str| {
+        let mut parts = word.split(':');
+        !word.starts_with('-') && parts.clone().count() <= 2 && parts.all(|part| !part.is_empty())
+    };
     let why = |package: Option<&str>, note: Option<&str>| Command::Why {
         package: package.map(str::to_string),
         note: note.map(str::to_string),
@@ -88,6 +92,7 @@ mod tests {
         assert_eq!(parsed(&["import"]), Command::Import);
         assert_eq!(parsed(&["why"]), why(None, None));
         assert_eq!(parsed(&["why", "jq"]), why(Some("jq"), None));
+        assert_eq!(parsed(&["why", "jq:amd64"]), why(Some("jq:amd64"), None));
         assert_eq!(
             parsed(&["why", "jq", "--note", "-v for the web app"]),
             why(Some("jq"), Some("-v for the web app"))
@@ -120,6 +125,11 @@ mod tests {
             &["why", "--note"],
             &["why", "--all"],
             &["why", ""],
+            &["why", "jq:"],
+            &["why", ":amd64"],
+            &["why", "jq:amd64:i386"],
+            &["why", "jq::amd64"],
+            &["why", "jq:", "--note", "for work"],
             &["export", "--output"],
             &["export", "packages.txt"],
             &["export", "--output", "a", "b"],
