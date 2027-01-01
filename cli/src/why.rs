@@ -344,7 +344,13 @@ fn look_up<'a>(
     let Some(asked) = package else {
         return Ok((store, report.skipped, None));
     };
+    let this_computer;
     let (name, arch) = match asked.split_once(':') {
+        // To apt, and in the list of `export`, this computer's own architecture.
+        Some((name, "native")) => {
+            this_computer = system::architecture()?;
+            (name, Some(this_computer.as_str()))
+        }
         Some((name, arch)) => (name, Some(arch).filter(|&arch| arch != "all")),
         None => (asked, None),
     };
@@ -1840,6 +1846,44 @@ End-Date: 2026-03-14  10:20:40
              \x20 terraform (needed for the lab) hello\n\
              \x20 came along: libexample\n"
         );
+    }
+
+    /// `export` writes a name that ends in `+` or `-` as `NAME:native`, and apt
+    /// takes `NAME:native` for the package of this computer's architecture.
+    #[test]
+    fn does_not_call_an_installed_name_with_native_not_installed() {
+        let ran = Machine::new("").asked("bash:native");
+        assert!(!ran.err.contains("is not installed"), "{}", ran.err);
+    }
+
+    /// `NAME:native` has the record and the note of `NAME` on this computer,
+    /// which is amd64, and a note given with it is saved on the name.
+    #[test]
+    fn answers_for_a_name_with_native_from_this_architecture() {
+        let machine = Machine::new(LOG);
+        let ran = machine.ran(Some("terraform:native"), Some("servers"), false, b"");
+        assert_eq!((ran.code, ran.err.as_str()), (0, ""), "{}", ran.out);
+        assert!(
+            ran.out
+                .starts_with("terraform:native: installed 2026-03-14 10:20\n"),
+            "{}",
+            ran.out
+        );
+        assert!(ran.out.contains("  note:    servers\n"), "{}", ran.out);
+        assert_eq!(machine.note("terraform").as_deref(), Some("servers"));
+    }
+
+    /// A record of another architecture alone is none of this computer's.
+    #[test]
+    fn does_not_take_another_architecture_for_native() {
+        let machine = Machine::new("");
+        let mut install = typed("libexample1", "apt install it").install;
+        install.arch = Some("i386".to_string());
+        machine.store().save(&[install]).unwrap();
+        assert_eq!(machine.asked("libexample1:i386").code, 0);
+        let ran = machine.asked("libexample1:native");
+        let said = "libexample1:native is not installed and has no record.\n";
+        assert_eq!((ran.code, ran.err.as_str()), (1, said));
     }
 
     #[test]

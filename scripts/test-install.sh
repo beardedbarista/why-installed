@@ -1796,9 +1796,14 @@ all_installed() {
 # plus_names: a list written by `export`, with names that end in + or -,
 # installs exactly those, and apt marks them as chosen.
 plus_names() {
-  local status out list chosen before what
+  local status out list chosen before what plain
   what="names that end in + or -, foreign architectures: $(dpkg --print-foreign-architectures | paste -sd ' ')"
   quietly sudo apt-get install -y t-zx+ t-zy t-zy+ t-zm- minisat+
+  # The list's own spelling of a name, asked about.
+  plain=$(/work/dist/why-installed why minisat+ 2>&1)
+  shows_in "$what: why minisat+ has a record" 'minisat+: installed ' "$plain"
+  same "$what: why NAME:native answers like why NAME" "${plain/#minisat+:/minisat+:native:}" \
+    "$(/work/dist/why-installed why minisat+:native 2>&1)"
   chosen=$(apt-mark showmanual | sort)
   before=$(all_installed)
   run_export
@@ -1903,6 +1908,10 @@ scenario_export() {
   "$why" why t-only --note 'from a stranger' >/dev/null
   "$why" why tree --note 'removed since' >/dev/null
   quietly sudo apt-get remove -y tree
+  # Installed for i386 alone, so not under this computer's own architecture.
+  same 'why NAME:native of a package of another architecture alone' \
+    't-foreign:native is not installed and has no record.' "$("$why" why t-foreign:native 2>&1)"
+  shows_in 'why NAME:i386 of it' 't-foreign:i386: installed ' "$("$why" why t-foreign:i386 2>&1)"
 
   local from to took best=999999
   for _ in 1 2 3 4 5; do

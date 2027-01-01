@@ -381,7 +381,8 @@ colon, and `NAME:A:B`, are wrong usage.
 - If apt's logs have a row for a package, its row from bash history is ignored.
 - `NAME:ARCH` uses the rows of that architecture and those of an unknown one. An
   architecture with no rows is "no record". `NAME:all` uses every row, since apt
-  logs such packages under the computer's own architecture.
+  logs such packages under the computer's own architecture. `NAME:native` is this
+  computer's architecture, as to apt and as the list of `export` writes it.
 - One run that installed a package for two architectures is one install. It came
   along only if it did so for both. Rows with different folders, an unknown one
   included, are of different runs, here and in the diary.
