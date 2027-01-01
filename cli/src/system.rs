@@ -121,6 +121,13 @@ pub fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
+/// Whether the folder of the file may not be searched, so that nobody here can
+/// say whether the file is there.
+#[must_use]
+pub fn hidden(path: &Path) -> bool {
+    matches!(fs::metadata(path), Err(cause) if cause.kind() == ErrorKind::PermissionDenied)
+}
+
 /// This computer, as `export` asks it.
 pub struct Host;
 
@@ -195,7 +202,7 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        Host, apt_why, installed_names, installed_packages, is_installed, read_if_there,
+        Host, apt_why, hidden, installed_names, installed_packages, is_installed, read_if_there,
         read_maybe_gzip, run,
     };
     use crate::export::Computer;
@@ -333,6 +340,23 @@ mod tests {
         for path in [plain.join("below"), damaged] {
             let error = read_if_there(&path).unwrap_err().to_string();
             assert!(error.contains(path.to_str().unwrap()), "{error}");
+        }
+    }
+
+    /// A folder that may not be searched needs a user without that right,
+    /// which the tests need not be: the install test has it.
+    #[test]
+    fn hides_only_what_may_not_be_searched_for() {
+        let scratch = Scratch::new();
+        let plain = scratch.write("there", "x");
+        let missing = scratch.path().join("missing");
+        for path in [
+            &plain,
+            &missing,
+            &plain.join("below"),
+            &missing.join("below"),
+        ] {
+            assert!(!hidden(path), "{path:?}");
         }
     }
 

@@ -66,6 +66,15 @@ pub struct Item {
     pub note: Option<String>,
 }
 
+/// Why there is no list of the original packages to leave out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unlisted {
+    /// The installer left none.
+    Missing,
+    /// Its folder may not be searched, so it may or may not be there.
+    Hidden,
+}
+
 /// What a `release` line of a repository says.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Repository {
@@ -322,15 +331,17 @@ fn commented(item: &Item, with_address: bool) -> Vec<String> {
 
 /// The list. Every line that is not a package to install is empty or starts
 /// with `#`, and every text from outside is made one line by [`clean`].
-fn render(system: &System, items: &[Item], original_known: bool) -> String {
+fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String {
     let mut lines = Vec::new();
-    if !original_known {
-        lines.push(
-            "# May include packages that came with the system: its list of original packages \
-             is missing."
-                .to_string(),
-        );
-    }
+    lines.extend(unlisted.map(|unlisted| {
+        let why = match unlisted {
+            Unlisted::Missing => "is missing",
+            Unlisted::Hidden => "could not be looked for",
+        };
+        format!(
+            "# May include packages that came with the system: its list of original packages {why}."
+        )
+    }));
     let or_unknown = |fact: &Option<String>| fact.as_deref().map_or("unknown".into(), clean);
     lines.push(format!(
         "# Made by why-installed on {} {}. Use it on the same release:",
@@ -523,10 +534,14 @@ fn refused(cause: &str) -> Error {
     }
 }
 
-/// The original packages, or `None` if the installer left no list of them.
-fn original(path: &Path, native: &str) -> Result<Option<BTreeSet<String>>, Error> {
+/// The original packages, or why there is no list of them.
+fn original(path: &Path, native: &str) -> Result<Result<BTreeSet<String>, Unlisted>, Error> {
+    // The newer installer closes its folder to all but root and `adm`.
+    if system::hidden(path) {
+        return Ok(Err(Unlisted::Hidden));
+    }
     let Some(status) = system::read_if_there(path)? else {
-        return Ok(None);
+        return Ok(Err(Unlisted::Missing));
     };
     let names = originals(&String::from_utf8_lossy(&status), native);
     if names.is_empty() {
@@ -535,7 +550,7 @@ fn original(path: &Path, native: &str) -> Result<Option<BTreeSet<String>>, Error
             cause: "it lists no package, so it is damaged".into(),
         });
     }
-    Ok(Some(names))
+    Ok(Ok(names))
 }
 
 /// The latest recorded install of the package in its architecture.
@@ -554,7 +569,7 @@ fn gather(
     store: &Store,
     paths: &Paths,
     computer: &dyn Computer,
-) -> Result<(System, Vec<Item>, bool), Error> {
+) -> Result<(System, Vec<Item>, Option<Unlisted>), Error> {
     let system = system_of(&computer.os_release()?);
     let Some(codename) = system.codename.as_deref() else {
         return Err(refused(
@@ -575,7 +590,7 @@ fn gather(
     let original = original(&paths.installer_status, &native)?;
     let chosen: Vec<&str> = manual
         .iter()
-        .filter(|&name| !original.as_ref().is_some_and(|names| names.contains(name)))
+        .filter(|&name| !original.as_ref().is_ok_and(|names| names.contains(name)))
         .map(String::as_str)
         .collect();
     // Without names, apt would answer something else.
@@ -595,7 +610,7 @@ fn gather(
             note: store.note(base)?,
         });
     }
-    Ok((system, items, original.is_some()))
+    Ok((system, items, original.err()))
 }
 
 /// Runs `why-installed export`. It first saves what apt's logs and the hook's
@@ -617,12 +632,12 @@ pub fn run(
     for warning in &report.warnings {
         writeln!(err, "why-installed: warning: {warning}")?;
     }
-    let (system, items, original_known) = gather(&store, paths, computer)?;
+    let (system, items, unlisted) = gather(&store, paths, computer)?;
     // A damaged entry may be the record that is missing.
     if report.skipped > 0 && items.iter().any(|item| item.latest.is_none()) {
         write!(err, "{}", import::damaged(report.skipped))?;
     }
-    let list = render(&system, &items, original_known);
+    let list = render(&system, &items, unlisted);
     if let Some(path) = output {
         save(path, &list)?;
     } else {
@@ -643,8 +658,8 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::{
-        Computer, Item, Origin, Place, System, mode_to_set, originals, origins, place, render,
-        replace, repositories, run, save, system_of,
+        Computer, Item, Origin, Place, System, Unlisted, mode_to_set, originals, origins, place,
+        render, replace, repositories, run, save, system_of,
     };
     use crate::error::Error;
     use crate::import::Paths;
@@ -1014,7 +1029,7 @@ mod tests {
 
     #[test]
     fn writes_unknown_for_what_os_release_does_not_say() {
-        let text = render(&System::default(), &[], true);
+        let text = render(&System::default(), &[], None);
         assert_eq!(
             text,
             "# Made by why-installed on unknown unknown. Use it on the same release:\n\
@@ -1022,6 +1037,22 @@ mod tests {
              # Install: sudo apt-get update && sudo apt-get install -y \
              $(grep -v '^#' THIS_FILE)\n"
         );
+    }
+
+    /// A list that was not looked for is not said to be missing.
+    #[test]
+    fn says_why_the_original_list_was_not_used() {
+        for (unlisted, why) in [
+            (Unlisted::Missing, "is missing"),
+            (Unlisted::Hidden, "could not be looked for"),
+        ] {
+            let list = render(&System::default(), &[], Some(unlisted));
+            let first = format!(
+                "# May include packages that came with the system: its list of original \
+                 packages {why}.\n# Made by why-installed "
+            );
+            assert!(list.starts_with(&first), "{list}");
+        }
     }
 
     /// Decisions 2 and 3: which repositories count.
@@ -1260,7 +1291,7 @@ mod tests {
         ];
         for name in tied {
             for ubuntu in [true, false] {
-                let list = render(&System::default(), &[item(name, ubuntu)], true);
+                let list = render(&System::default(), &[item(name, ubuntu)], None);
                 let address = if ubuntu { "" } else { " (no repository known)" };
                 let part = format!(
                     "\n# Tied to this computer: its boot loader or kernel.\n# {name}{address}\n\
@@ -1270,7 +1301,7 @@ mod tests {
             }
         }
         for name in active {
-            let list = render(&System::default(), &[item(name, true)], true);
+            let list = render(&System::default(), &[item(name, true)], None);
             assert!(
                 list.ends_with(&format!("\n\n# No install recorded.\n{name}\n")),
                 "{list}"
@@ -1282,7 +1313,7 @@ mod tests {
             item("b:armhf", true),
             item("c:i386", false),
         ];
-        let list = render(&System::default(), &items, true);
+        let list = render(&System::default(), &items, None);
         let parts = "\n\n# For another architecture. First run these, then install them by \
                      name:\n#   sudo dpkg --add-architecture armhf\n#   sudo dpkg \
                      --add-architecture i386\n#   sudo apt-get update\n# a:i386\n#   No install \
@@ -1310,7 +1341,7 @@ mod tests {
         let mut items = [item("a", true), item("b", false)];
         items[0].latest = latest(row);
         items[1].latest = latest(came);
-        let list = render(&System::default(), &items, true);
+        let list = render(&System::default(), &items, None);
         assert!(
             list.contains("\n# unknown | unknown | folder unknown | error\na\n"),
             "{list}"
@@ -1382,7 +1413,7 @@ mod tests {
             "missing",
             "other-active",
         ];
-        for round in 0..200 {
+        for round in 0..200_usize {
             let mut text = || {
                 let mut text = String::new();
                 for _ in 0..random.below(8) {
@@ -1419,7 +1450,8 @@ mod tests {
                 release: Some(text()),
                 codename: None,
             };
-            let list = render(&system, &items, round % 2 == 0);
+            let unlisted = [None, Some(Unlisted::Missing), Some(Unlisted::Hidden)];
+            let list = render(&system, &items, unlisted[round % 3]);
             assert_eq!(
                 uncommented(&list),
                 ["active", "other-active"],

@@ -176,7 +176,9 @@ Things to know before you trust it:
 - Use it on the same Ubuntu release. One name that is not found, and apt installs
   nothing at all.
 - If Ubuntu was set up by its newer installer, there is no record of what came with
-  it, so the list holds some of that too, and says so at the top.
+  it, so the list holds some of that too, and says so at the top. That installer
+  also closes the folder to users outside the `adm` group, and the top line then
+  says the list of original packages could not be looked for.
 - It holds your folders, commands and notes. Read it before you share it.
 - A repository that falsely calls itself Ubuntu is believed.
 

@@ -1623,6 +1623,20 @@ block() {
     lines[count] == name' <<<"$out"
 }
 
+# outside_adm COMMAND...: runs it as sam without sam's other groups, `adm` among
+# them.
+outside_adm() {
+  sudo setpriv --reuid=sam --regid=sam --clear-groups env HOME=/home/sam "$@"
+}
+
+# listed: each package of the list in `out`, active or commented out.
+listed() {
+  awk '
+    /^[^#]/ { print }
+    /^# (Tied to|For another|Not found in)/ { commented = 1 }
+    commented && /^# [^ ]+( \(.*\))?$/ { print $2 }' <<<"$out" | sort
+}
+
 # check_refused WHAT TARGET ERR: `export --output TARGET` fails, says ERR and
 # leaves the file and its folder as they were.
 check_refused() {
@@ -1839,6 +1853,29 @@ libjq1" "$(block libjq1)"
   run_export
   same 'the original list unreadable: exit code and output' '2:' "$status:$out"
   sudo chmod 644 /var/log/installer/initial-status.gz
+
+  # The newer installer closes the folder to all but root and `adm`. Whether
+  # the file is there then cannot be known outside `adm`.
+  sudo chown root:adm /var/log/installer
+  sudo chmod 770 /var/log/installer
+  run_export
+  same 'a closed folder, in adm: exit code' 0 "$status"
+  same 'a closed folder, in adm: the original list is used' \
+    'hello jq libjq1' "$(active <<<"$out")"
+  same 'a closed folder, outside adm: the account is not in adm' sam "$(outside_adm id -nG)"
+  status=0
+  outside_adm test -e /var/log/installer/initial-status.gz || status=$?
+  same 'a closed folder, outside adm: the file cannot be looked for' 1 "$status"
+  status=0
+  out=$(cd /tmp && outside_adm "$why" export 2>/tmp/export.err) || status=$?
+  same 'a closed folder, outside adm: exit code' 0 "$status"
+  same 'a closed folder, outside adm: the first line' \
+    '# May include packages that came with the system: its list of original packages could not be looked for.' \
+    "$(head -n 1 <<<"$out")"
+  same 'a closed folder, outside adm: every chosen package is listed' \
+    "$(apt-mark showmanual | sort)" "$(listed)"
+  sudo chown root:root /var/log/installer
+  sudo chmod 755 /var/log/installer
 
   # The install command of the top lines, as a new machine would run it: by a
   # user with sudo, at a terminal, with the normal dialog. jq is removed first,

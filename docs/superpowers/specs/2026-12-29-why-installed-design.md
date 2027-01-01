@@ -540,6 +540,11 @@ The lines that do not start with `#` are the packages to install, and blank line
   packages that came with the system: its list of original packages is missing.` If
   it is there but cannot be read or unpacked, or lists no package, nothing is
   written.
+- The newer installer closes that folder to all but root and the `adm` group, so
+  outside them nobody can say whether the file is there. If the folder of the file
+  may not be searched, all are included, and the first line says `# May include
+  packages that came with the system: its list of original packages could not be
+  looked for.`
 
 **Which repositories count as Ubuntu's**
 
@@ -620,6 +625,8 @@ that asks a question freezes. A new machine must update apt's lists first.
 - On another release a name can be missing, and then nothing is installed.
 - A system set up by Ubuntu's newer installer has no list of its original
   packages, so the list also holds packages that came with Ubuntu.
+- An account outside the `adm` group of a system set up by the newer installer
+  cannot look for that list, so its list holds packages that came with Ubuntu.
 - An original package that was removed and later chosen again is left out.
 - A repository that falsely calls itself Ubuntu is believed.
 - The list shows folders, commands and notes: look through it before sharing it.
@@ -785,6 +792,9 @@ On Ubuntu 24.04 alone:
 - The install command of the top lines, run by a user with sudo at a
   pseudo-terminal, let a package ask its question in the dialog and got the answer.
 - With apt's lists missing, or only the main suite's, it wrote nothing.
+- With the folder of the original list closed as the newer installer closes it, a
+  user outside `adm` got every chosen package, under a first line that says the
+  list could not be looked for. No system of that installer was tried.
 - A run took about 0.9 seconds, best of 5, in the container.
 
 Not tried: a rebuild of another machine from a list, Ubuntu Pro switched on, a real
