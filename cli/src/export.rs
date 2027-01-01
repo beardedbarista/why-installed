@@ -1464,6 +1464,167 @@ mod tests {
         }
     }
 
+    /// A repository with a random release line, and what the design says of it.
+    struct Made {
+        described: String,
+        release: String,
+        address: String,
+        suite: &'static str,
+        counts: bool,
+        main: bool,
+        pro: bool,
+    }
+
+    fn made(random: &mut Random, number: usize) -> Made {
+        let mut one_of = |values: &[Option<&'static str>]| {
+            values.get(random.below(values.len())).copied().flatten()
+        };
+        let origin = one_of(&[
+            Some("Ubuntu"),
+            Some("Ubuntu"),
+            Some("Ubuntu"),
+            None,
+            Some(""),
+            Some("ubuntu"),
+            Some("Ubuntu2"),
+            Some("UbuntuESM"),
+            Some("UbuntuESMApps"),
+            Some("LP-PPA-example"),
+        ]);
+        let version = one_of(&[Some("24.04"), Some("24.04"), None, Some("")]);
+        let codename = one_of(&[Some("noble"), Some("noble"), Some("focal"), None, Some("")]);
+        let archive = one_of(&[
+            Some("noble"),
+            Some("noble-updates"),
+            Some("noble-proposed"),
+            Some("stable"),
+            None,
+        ]);
+        let suite = one_of(&[
+            Some("noble"),
+            Some("noble-updates"),
+            Some("focal"),
+            Some("./"),
+        ])
+        .unwrap_or("./");
+        let address = format!("http://h{number}.example/ubuntu");
+        let described = if suite == "./" {
+            format!("{address} ./ Packages")
+        } else {
+            format!("{address} {suite}/universe amd64 Packages")
+        };
+        let release: Vec<String> = [
+            ("v", version),
+            ("o", origin),
+            ("a", archive),
+            ("n", codename),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| format!("{name}={value}")))
+        .collect();
+        let counts = origin == Some("Ubuntu")
+            && version == Some("24.04")
+            && codename == Some("noble")
+            && archive != Some("noble-proposed");
+        Made {
+            described,
+            release: release.join(","),
+            address,
+            suite,
+            counts,
+            main: counts && archive == Some("noble"),
+            pro: origin.is_some_and(|origin| origin.starts_with("UbuntuESM")),
+        }
+    }
+
+    /// A priority as apt writes it, of any width.
+    fn priority(random: &mut Random) -> String {
+        let priorities = [500, 100, 1, 0, -1, -10, 990, 1001, 32767, -32768];
+        let priority = priorities.get(random.below(priorities.len())).unwrap();
+        format!("{priority:>4}")
+    }
+
+    /// Some of the repositories, in any order.
+    fn some_of<'a>(random: &mut Random, made: &'a [Made]) -> Vec<&'a Made> {
+        (0..random.below(3))
+            .filter_map(|_| made.get(random.below(made.len())))
+            .collect()
+    }
+
+    /// A seeded random test: repositories with any release lines, and versions
+    /// from any of them, against the rules of the design.
+    #[test]
+    fn takes_origins_from_random_policy_texts() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        for round in 0..3000_u32 {
+            let count = random.below(5);
+            let repos: Vec<Made> = (0..count).map(|number| made(&mut random, number)).collect();
+            let mut listed = String::new();
+            for repo in &repos {
+                for piece in [
+                    &priority(&mut random),
+                    " ",
+                    &repo.described,
+                    "\n     release ",
+                    &repo.release,
+                    "\n     origin h\n",
+                ] {
+                    listed.push_str(piece);
+                }
+            }
+            let said = repositories(&sources(&listed), "noble");
+            assert_eq!(
+                said.values().any(|repository| repository.main),
+                repos.iter().any(|repo| repo.main),
+                "{round}: {listed}"
+            );
+
+            let installed = some_of(&mut random, &repos);
+            let other = some_of(&mut random, &repos);
+            let newer = !other.is_empty() && random.below(2) == 0;
+            let version = |random: &mut Random, mark: &str, from: &[&Made]| {
+                let head = [mark, "1.0 ", priority(random).trim_start(), "\n"].concat();
+                let sources = from.iter().map(|repo| {
+                    ["       ", &priority(random), " ", &repo.described, "\n"].concat()
+                });
+                [head].into_iter().chain(sources).collect::<String>()
+            };
+            let mut text =
+                "jq:\n  Installed: 1.0\n  Candidate: (none)\n  Version table:\n".to_string();
+            if newer {
+                text += &version(&mut random, "     ", &other);
+            }
+            text += &version(&mut random, " *** ", &installed);
+            text += "        100 /var/lib/dpkg/status\n";
+            if !newer && !other.is_empty() {
+                text += &version(&mut random, "     ", &other);
+            }
+
+            let all: Vec<&Made> = if newer {
+                other.iter().chain(&installed).copied().collect()
+            } else {
+                installed.iter().chain(&other).copied().collect()
+            };
+            let shown = |repo: &&Made| Place {
+                address: repo.address.clone(),
+                suite: repo.suite.to_string(),
+            };
+            let expected = Origin {
+                ubuntu: all.iter().any(|repo| repo.counts),
+                place: installed.first().or(all.first()).map(shown),
+                elsewhere: installed
+                    .first()
+                    .filter(|_| !installed.iter().any(|repo| repo.counts || repo.pro))
+                    .map(shown),
+            };
+            assert_eq!(
+                origins(&text, &said).get("jq"),
+                Some(&expected),
+                "{round}: {listed}{text}"
+            );
+        }
+    }
+
     #[test]
     fn writes_only_the_top_lines_without_a_chosen_package() {
         let scratch = Scratch::new();
