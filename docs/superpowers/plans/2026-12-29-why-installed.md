@@ -392,16 +392,16 @@ error are marked (database version 2), and a few messages are clearer.
 
 The rules, the example, the install command and the known limits are those of spec section 9. They replace the first version of this task, which took any repository labelled `o=Ubuntu` and piped the names through `xargs`; both were shown wrong with real apt.
 
-- [ ] **Step 1: Write failing tests:**
+- [x] **Step 1: Write failing tests:**
   - `matches_the_spec_example`: output equals the example in spec section 9.
   - One for each rule of spec section 9, among them which repositories count, refusing without apt's lists, each part of the list, and `--output`.
   - `a_note_cannot_add_a_package`, and a seeded random test: whatever notes, commands, folders and addresses hold, the uncommented lines that are not empty are exactly the active names.
   - `survives_a_closed_pipe`: writing to a closed pipe exits `0` with nothing on standard error.
-- [ ] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 3: Implement and connect.**
-- [ ] **Step 4: Run** `make check`. Expected: pass.
-- [ ] **Step 5: Commit** `Export a commented package list`.
-- [ ] **Step 6: Try it with real apt** in `scripts/test-install.sh`, on Ubuntu 24.04 and 26.04, and add one plant for each part of the rule for which repositories count (`o=`, `v=`, `n=`, `-proposed`), and one that narrows which names are tied to the computer. `make plants` then reports 22 of 22.
+- [x] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
+- [x] **Step 3: Implement and connect.**
+- [x] **Step 4: Run** `make check`. Expected: pass.
+- [x] **Step 5: Commit** `Export a commented package list`.
+- [x] **Step 6: Try it with real apt** in `scripts/test-install.sh`, on Ubuntu 24.04 and 26.04, and add one plant for each part of the rule for which repositories count (`o=`, `v=`, `n=`, `-proposed`), and one that narrows which names are tied to the computer. `make plants` then reports 22 of 22.
 
 ---
 

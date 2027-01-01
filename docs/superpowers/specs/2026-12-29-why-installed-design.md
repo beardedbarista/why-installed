@@ -820,7 +820,7 @@ On Ubuntu 24.04 alone:
 - It left uncommented only what Ubuntu's own repositories of that release offer,
   with a stranger's repository labelled `Ubuntu`, one saying `o=Ubuntu` without a
   version, a proposed suite, the focal archive, a local package, an i386 package, a
-  `linux-*` package and a boot loader also present. `apt-get install -s` took those
+  `linux-*` package and a boot loader also present. `apt install -s` took those
   names.
 - The install command of the top lines, run by a user with sudo at a
   pseudo-terminal, asked when it would install more packages than the command
