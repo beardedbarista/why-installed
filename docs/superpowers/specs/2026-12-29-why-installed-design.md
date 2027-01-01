@@ -498,7 +498,7 @@ unknown | apt install jq | folder unknown
 ```
 # Made by why-installed on Ubuntu 24.04. Use it on the same release:
 # apt installs nothing at all if one name is not found.
-# Install: sudo apt-get update && sudo apt-get install -y $(grep -v '^#' THIS_FILE)
+# Install: sudo apt-get update && sudo apt-get install $(grep -v '^#' THIS_FILE)
 
 # 2026-02-05 08:30 | came along with: apt install jq | folder unknown
 libjq1
@@ -603,8 +603,13 @@ The system and release are `NAME` and `VERSION_ID` from `/etc/os-release`, each
 command. The list holds no date of its own, so the same data gives the same file.
 
 ```
-sudo apt-get update && sudo apt-get install -y $(grep -v '^#' FILE)
+sudo apt-get update && sudo apt-get install $(grep -v '^#' FILE)
 ```
+
+There is no `-y`, so that the person decides: apt shows what it would remove and
+asks, so read the REMOVED part before saying yes. It does not always ask before
+installing: when nothing is removed and it installs as many packages as the command
+names, it goes on, even if some of them are others than those named.
 
 The names go on the command line, not through `xargs`: with `xargs sudo`, a package
 that asks a question freezes. A new machine must update apt's lists first.
@@ -796,7 +801,13 @@ On Ubuntu 24.04 alone:
   `linux-*` package and a boot loader also present. `apt-get install -s` took those
   names.
 - The install command of the top lines, run by a user with sudo at a
-  pseudo-terminal, let a package ask its question in the dialog and got the answer.
+  pseudo-terminal, asked when it would install more packages than the command
+  named: `n` installed nothing, and after `y` a package asked its question in the
+  dialog and got the answer. With `grub-xen` added to a list on a machine with
+  `grub-pc`, apt showed `grub-pc` under REMOVED, and `n` kept it, also when the
+  counts matched. In trials by hand, apt 2.8.4 and 3.2.1 installed two packages
+  that were not named, without asking, when the counts matched and nothing was
+  removed.
 - With apt's lists missing, or only the main suite's, it wrote nothing.
 - With the folder of the original list closed as the newer installer closes it, a
   user outside `adm` got every chosen package, under a first line that says the

@@ -352,7 +352,7 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
     ));
     lines.push("# apt installs nothing at all if one name is not found.".to_string());
     lines.push(
-        "# Install: sudo apt-get update && sudo apt-get install -y $(grep -v '^#' THIS_FILE)"
+        "# Install: sudo apt-get update && sudo apt-get install $(grep -v '^#' THIS_FILE)"
             .to_string(),
     );
 
@@ -1063,7 +1063,7 @@ mod tests {
             text,
             "# Made by why-installed on unknown unknown. Use it on the same release:\n\
              # apt installs nothing at all if one name is not found.\n\
-             # Install: sudo apt-get update && sudo apt-get install -y \
+             # Install: sudo apt-get update && sudo apt-get install \
              $(grep -v '^#' THIS_FILE)\n"
         );
     }
@@ -1081,6 +1081,20 @@ mod tests {
                  packages {why}.\n# Made by why-installed "
             );
             assert!(list.starts_with(&first), "{list}");
+        }
+    }
+
+    /// The owner's rule: nobody is shown a command that says yes for them.
+    #[test]
+    fn shows_no_command_that_says_yes_beforehand() {
+        let command = "sudo apt-get update && sudo apt-get install $(grep -v '^#' ";
+        let readme = include_str!("../../README.md");
+        let list = render(&System::default(), &[], None);
+        for text in [SPEC, readme, &list] {
+            assert!(text.contains(command), "{text}");
+            for line in text.lines().filter(|line| line.contains("$(grep")) {
+                assert!(!line.contains(" -y"), "{line}");
+            }
         }
     }
 

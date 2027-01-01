@@ -147,7 +147,7 @@ An invented, shortened example:
 ```
 # Made by why-installed on Ubuntu 24.04. Use it on the same release:
 # apt installs nothing at all if one name is not found.
-# Install: sudo apt-get update && sudo apt-get install -y $(grep -v '^#' THIS_FILE)
+# Install: sudo apt-get update && sudo apt-get install $(grep -v '^#' THIS_FILE)
 
 # 2026-01-20 09:12 | apt install cups printer-driver-cups-pdf | folder unknown
 # Note: office printer
@@ -162,10 +162,12 @@ printer-driver-cups-pdf
 On the new machine, install what is not commented out:
 
 ```
-sudo apt-get update && sudo apt-get install -y $(grep -v '^#' packages.txt)
+sudo apt-get update && sudo apt-get install $(grep -v '^#' packages.txt)
 ```
 
 Use that exact form. Piped through `xargs`, a package that asks a question freezes.
+There is no `-y`, because you decide: apt asks before it removes anything, so read
+the REMOVED part before saying yes. It does not always ask before installing.
 
 Commented out are packages that are not in Ubuntu's own repositories, boot loaders
 and kernels, which belong to the old computer, and packages for another

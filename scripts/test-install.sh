@@ -1629,6 +1629,38 @@ outside_adm() {
   sudo setpriv --reuid=sam --regid=sam --clear-groups env HOME=/home/sam "$@"
 }
 
+# answer_apt ANSWER: runs the command in /tmp/install.sh at a terminal, types
+# ANSWER when apt asks whether to go on, and answers the package's question if
+# one follows. Sets `status` and `out` to what the terminal showed.
+answer_apt() {
+  # The package's script writes its answer as root.
+  rm -f "$terminal"
+  sudo rm -f /tmp/answer
+  status=0
+  (cd /tmp && TERM=xterm timeout 120 script -qefc 'bash /tmp/install.sh' /dev/null) \
+    >"$terminal" < <(
+    for _ in {1..6}; do
+      wait_for 'Do you want to continue?'
+      ! grep -qF 'Do you want to continue?' "$terminal" || break
+    done
+    sleep 1
+    type_keys "$1\r"
+    if [[ $1 == y ]]; then
+      for _ in {1..10}; do
+        wait_for 'Accept the licence'
+        ! grep -qF 'Accept the licence' "$terminal" || break
+      done
+      sleep 1
+      # From No to Yes, and Enter.
+      type_keys '\033[D'
+      sleep 1
+      type_keys '\r'
+    fi
+    sleep 10
+  ) || status=$?
+  out=$(tr -d '\r' <"$terminal")
+}
+
 # shows_in WHAT TEXT FOUND: FOUND holds TEXT.
 shows_in() {
   if [[ $3 == *"$2"* ]]; then
@@ -1909,38 +1941,68 @@ libjq1" "$(block libjq1)"
   sudo chmod 755 /var/log/installer
 
   # The install command of the top lines, as a new machine would run it: by a
-  # user with sudo, at a terminal, with the normal dialog. jq is removed first,
-  # so that there is something to install again.
-  quietly sudo apt-get remove -y jq libjq1
+  # user with sudo, at a terminal, with the normal dialog. hello and jq are
+  # removed first, with all that jq brought. Apt then installs more packages than
+  # the command names: when the two counts match and nothing is removed, it does
+  # not ask.
+  quietly sudo apt-get remove -y hello jq libjq1 libonig5
   printf '%s\nt-asks\n' "$list" >/tmp/install-list
   sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/install-list|' >/tmp/install.sh
   same 'the install command' \
-    "sudo apt-get update && sudo apt-get install -y \$(grep -v '^#' /tmp/install-list)" \
+    "sudo apt-get update && sudo apt-get install \$(grep -v '^#' /tmp/install-list)" \
     "$(cat /tmp/install.sh)"
-  rm -f "$terminal" /tmp/answer
-  status=0
-  (cd /tmp && TERM=xterm timeout 120 script -qefc 'bash /tmp/install.sh' /dev/null) \
-    >"$terminal" < <(
-    for _ in {1..10}; do
-      wait_for 'Accept the licence'
-      ! grep -qF 'Accept the licence' "$terminal" || break
-    done
-    sleep 1
-    # From No to Yes, and Enter.
-    type_keys '\033[D'
-    sleep 1
-    type_keys '\r'
-    sleep 10
-  ) || status=$?
-  same 'the install command: exit code' 0 "$status"
+
+  answer_apt n
+  shows 'the install command: apt asks before it goes on' 'Do you want to continue?'
+  same 'the install command, answered no: exit code' 1 "$status"
+  for package in t-asks jq libjq1 hello; do
+    if installed "$package"; then
+      fail 'the install command, answered no' "$package not installed" "$out"
+    else
+      pass "the install command, answered no: $package is not installed"
+    fi
+  done
+
+  answer_apt y
+  same 'the install command, answered yes: exit code' 0 "$status"
   same 'the install command: the package could ask' 'ANSWER true' "$(cat /tmp/answer 2>&1)"
   for package in t-asks jq libjq1 hello; do
     if installed "$package"; then
-      pass "the install command: $package is installed"
+      pass "the install command, answered yes: $package is installed"
     else
-      fail 'the install command' "$package installed" "$(tail -n 20 "$terminal")"
+      fail 'the install command, answered yes' "$package installed" "$(tail -n 20 <<<"$out")"
     fi
   done
+
+  # A list that holds another boot loader: apt says what goes, and asks.
+  quietly sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y grub-pc
+  printf '%s\ngrub-xen\n' "$list" >/tmp/install-list
+  answer_apt n
+  local removed
+  removed=$(awk '/^The following packages will be REMOVED:/ { on = 1; next }
+    /^[^ ]/ { on = 0 }
+    on' <<<"$out")
+  if [[ " ${removed//$'\n'/ } " == *' grub-pc '* ]]; then
+    pass "another boot loader in the list: grub-pc is under REMOVED: ${removed//$'\n'/ }"
+  else
+    fail 'another boot loader in the list' 'grub-pc under REMOVED' "$out"
+  fi
+  same 'another boot loader, answered no: exit code' 1 "$status"
+  if installed grub-pc && ! installed grub-xen; then
+    pass 'another boot loader, answered no: grub-pc is kept'
+  else
+    fail 'another boot loader, answered no' 'grub-pc kept and no grub-xen' "$out"
+  fi
+  # As many names as packages to install: apt asks all the same, as it removes.
+  printf 'hello\ngrub-xen\n' >/tmp/install-list
+  answer_apt n
+  shows 'a removal with matching counts: two to install' '2 newly installed, 2 to remove'
+  shows 'a removal with matching counts: apt asks' 'Do you want to continue?'
+  if installed grub-pc; then
+    pass 'a removal with matching counts, answered no: grub-pc is kept'
+  else
+    fail 'a removal with matching counts, answered no' 'grub-pc kept' "$out"
+  fi
 
   # A held package is a chosen one like any other.
   run_export
