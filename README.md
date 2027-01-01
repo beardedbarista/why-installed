@@ -169,7 +169,8 @@ Use that exact form. Piped through `xargs`, a package that asks a question freez
 
 Commented out are packages that are not in Ubuntu's own repositories, boot loaders
 and kernels, which belong to the old computer, and packages for another
-architecture. Without `--output` the list is printed.
+architecture. The old installer's own `ubiquity` and `oem-config` packages count
+with the boot loaders. Without `--output` the list is printed.
 
 Things to know before you trust it:
 

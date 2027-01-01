@@ -189,6 +189,11 @@ rule 'another release of Ubuntu counts' \
 rule 'proposed updates count' \
   's/ends_with("-proposed")/ends_with("-planted")/'
 
+# A boot loader left as a package to install removes the new computer's own.
+plant 'fewer boot packages are tied to the computer' 'tests' \
+  'puts_each_package_in_one_part ... FAILED' \
+  sed -i 's/\["grub", "systemd-boot",/["grub-pc", "systemd-boot",/' cli/src/export.rs
+
 echo "plants: $((total - ${#missed[@]})) of $total caught"
 if ((${#missed[@]} > 0)); then
   printf 'plants: not caught: %s\n' "${missed[@]}"

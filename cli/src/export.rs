@@ -282,15 +282,17 @@ fn originals(status: &str, native: &str) -> BTreeSet<String> {
 }
 
 /// Whether the package is a boot loader or a kernel, which belong to one
-/// computer.
+/// computer. `ubiquity` and `oem-config` are counted with them: installing
+/// `ubiquity` removes the usual UEFI boot loader.
 fn tied(name: &str) -> bool {
     let name = name.split_once(':').map_or(name, |(name, _)| name);
-    matches!(
-        name,
-        "grub2" | "grub-gfxpayload-lists" | "shim" | "shim-signed" | "refind"
-    ) || ["grub-pc", "grub-efi", "systemd-boot"]
+    ["grub", "systemd-boot", "ubiquity", "oem-config"]
         .iter()
         .any(|start| name.starts_with(start))
+        || matches!(
+            name,
+            "shim" | "shim-signed" | "refind" | "boot-managed-by-snapd"
+        )
         || (name.starts_with("linux-") && !matches!(name, "linux-libc-dev" | "linux-firmware"))
 }
 
@@ -500,7 +502,7 @@ fn replace(path: &Path, content: impl FnOnce(&mut File) -> io::Result<()>) -> io
         if let Some(group) = existing.as_ref().map(MetadataExt::gid)
             && group != new.gid()
         {
-            fchown(&file, None, Some(group))?;
+            fchown(&file, None, Some(group)).map_err(group_refused)?;
         }
         let mode = existing.as_ref().map(MetadataExt::mode);
         if let Some(mode) = mode_to_set(mode, new.mode() & 0o7777) {
@@ -519,7 +521,25 @@ fn replace(path: &Path, content: impl FnOnce(&mut File) -> io::Result<()>) -> io
     done
 }
 
+/// Why a file's group could not be given to the file that replaces it.
+fn group_refused(cause: io::Error) -> io::Error {
+    if cause.kind() != ErrorKind::PermissionDenied {
+        return cause;
+    }
+    io::Error::new(
+        cause.kind(),
+        "the file belongs to a group this account may not give a file to, so it was not \
+         replaced",
+    )
+}
+
 fn save(path: &Path, list: &str) -> Result<(), Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Usage {
+            command: "why-installed export --output".to_string(),
+            cause: "the name of the file is empty".into(),
+        });
+    }
     replace(path, |file| file.write_all(list.as_bytes())).map_err(|cause| Error::File {
         path: path.to_path_buf(),
         cause: cause.into(),
@@ -613,6 +633,15 @@ fn gather(
     Ok((system, items, original.err()))
 }
 
+/// Writes to standard error. What cannot be written there is dropped: it must
+/// never stop the list, and a pipe that broke there would pass in `main` for
+/// output that nobody wants any more.
+fn say(err: &mut dyn Write, text: &str) {
+    match err.write_all(text.as_bytes()) {
+        Ok(()) | Err(_) => {}
+    }
+}
+
 /// Runs `why-installed export`. It first saves what apt's logs and the hook's
 /// log say.
 ///
@@ -630,12 +659,12 @@ pub fn run(
     let mut store = Store::open(&paths.database)?;
     let report = import::refresh_to_answer(&mut store, paths)?;
     for warning in &report.warnings {
-        writeln!(err, "why-installed: warning: {warning}")?;
+        say(err, &format!("why-installed: warning: {warning}\n"));
     }
     let (system, items, unlisted) = gather(&store, paths, computer)?;
     // A damaged entry may be the record that is missing.
     if report.skipped > 0 && items.iter().any(|item| item.latest.is_none()) {
-        write!(err, "{}", import::damaged(report.skipped))?;
+        say(err, &import::damaged(report.skipped));
     }
     let list = render(&system, &items, unlisted);
     if let Some(path) = output {
@@ -658,8 +687,8 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::{
-        Computer, Item, Origin, Place, System, Unlisted, mode_to_set, originals, origins, place,
-        render, replace, repositories, run, save, system_of,
+        Computer, Item, Origin, Place, System, Unlisted, group_refused, mode_to_set, originals,
+        origins, place, render, replace, repositories, run, save, system_of,
     };
     use crate::error::Error;
     use crate::import::Paths;
@@ -1278,12 +1307,28 @@ mod tests {
             "linux-image-6.8.0-49-generic",
             "linux-libc-dev-extra",
             "linux-generic:i386",
-        ];
-        let active = [
+            // Boot loaders too: installing one removes `grub-pc`.
+            "grub-coreboot",
+            "grub-ieee1275",
+            "grub-linuxbios",
+            "grub-xen",
+            "boot-managed-by-snapd",
+            // Every name that starts so.
             "grub",
             "grub-common",
             "grub2-common",
+            "ubiquity",
+            "ubiquity-frontend-gtk",
+            "oem-config",
+            "oem-config-gtk",
+            "boot-managed-by-snapd:i386",
+        ];
+        let active = [
             "shim-helper",
+            "shimmer-themes",
+            "refind-theme",
+            "os-prober",
+            "memtest86+",
             "linux-firmware",
             "linux-libc-dev",
             "linuxinfo",
@@ -1721,6 +1766,71 @@ mod tests {
         names
     }
 
+    /// A warning that cannot be written never stops the list: exit 0 of
+    /// `--output` means that the file is there.
+    #[test]
+    fn writes_the_list_though_no_warning_can_be_written() {
+        struct Broken(ErrorKind);
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::StorageFull] {
+            let scratch = Scratch::new();
+            let (paths, computer) = example(&scratch);
+            // One warning, and the count of damaged entries.
+            fs::remove_file(&paths.hook_log).unwrap();
+            scratch.write("apt/history.log", "Start-Date: nonsense\n\n");
+            let target = scratch.path().join("list");
+            let mut out = Vec::new();
+            let code = run(
+                &paths,
+                Some(&target),
+                &computer,
+                &mut out,
+                &mut Broken(kind),
+            );
+            assert_eq!(code.map_err(|failure| failure.to_string()), Ok(0));
+            assert!(
+                fs::read_to_string(&target)
+                    .unwrap()
+                    .starts_with("# Made by")
+            );
+            let code = run(&paths, None, &computer, &mut out, &mut Broken(kind));
+            assert_eq!(code.map_err(|failure| failure.to_string()), Ok(0));
+            assert_eq!(out, fs::read(&target).unwrap());
+        }
+    }
+
+    #[test]
+    fn says_that_an_empty_name_is_empty() {
+        let error = save(Path::new(""), "new\n").unwrap_err().to_string();
+        assert!(error.contains("the name of the file is empty"), "{error}");
+    }
+
+    /// Only a user who is not root can be refused a group, so the install test
+    /// has the whole case.
+    #[test]
+    fn says_why_a_group_cannot_be_kept() {
+        let refused = group_refused(ErrorKind::PermissionDenied.into());
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            refused.to_string(),
+            "the file belongs to a group this account may not give a file to, so it was not \
+             replaced"
+        );
+        // Another failure keeps its own words.
+        let other = group_refused(ErrorKind::StorageFull.into());
+        assert_eq!(
+            other.to_string(),
+            io::Error::from(ErrorKind::StorageFull).to_string()
+        );
+    }
+
     /// Decision 11.
     #[test]
     fn writes_the_list_to_a_file() {
@@ -1801,7 +1911,11 @@ mod tests {
     fn refuses_a_file_it_may_not_write_to() {
         let scratch = Scratch::new();
         let program = scratch.path().join("sleep");
-        fs::copy("/bin/sleep", &program).unwrap();
+        // By another process: a copy made here would leave this one a handle to
+        // write with, which a program that another test starts can hold for a
+        // moment, and then the copy cannot be run.
+        let copied = Command::new("cp").arg("/bin/sleep").arg(&program).status();
+        assert!(copied.unwrap().success());
         let before = fs::read(&program).unwrap();
         let mut running = Command::new(&program).arg("30").spawn().unwrap();
         let saved = save(&program, "new\n");

@@ -1629,6 +1629,15 @@ outside_adm() {
   sudo setpriv --reuid=sam --regid=sam --clear-groups env HOME=/home/sam "$@"
 }
 
+# shows_in WHAT TEXT FOUND: FOUND holds TEXT.
+shows_in() {
+  if [[ $3 == *"$2"* ]]; then
+    pass "$1"
+  else
+    fail "$1" "$2" "$3"
+  fi
+}
+
 # listed: each package of the list in `out`, active or commented out.
 listed() {
   awk '
@@ -1811,6 +1820,14 @@ libjq1" "$(block libjq1)"
   echo old >"$folder/real/list"
   chmod 400 "$folder/real/list"
   check_refused 'a write-protected file' "$folder/real/list" 'Permission denied'
+  # One that sam may write, of a group that sam is not in.
+  chmod 666 "$folder/real/list"
+  sudo chgrp root "$folder/real/list"
+  check_refused 'a file of another group' "$folder/real/list" \
+    'the file belongs to a group this account may not give a file to'
+  run_export --output ''
+  same 'export --output with an empty name: exit code' 2 "$status"
+  shows_in 'export --output with an empty name: says why' 'the name of the file is empty' "$err"
   status=0
   (cd /tmp && "$why" export --output /dev/stdout 2>/tmp/export.err) | cat >/tmp/piped || status=$?
   same 'export --output onto a pipe: exit code' 2 "$status"
@@ -1877,6 +1894,17 @@ libjq1" "$(block libjq1)"
   same 'a closed folder, outside adm: the warning about the hook log' \
     'why-installed: warning: cannot read /var/log/why-installed/hook.log, so folders will be unknown: Permission denied (os error 13)' \
     "$(cat /tmp/export.err)"
+  # Outside `adm` there is a warning. With no one to read it, the file that
+  # was asked for is still written.
+  : >/tmp/export.status
+  (cd /tmp && sleep 1 && {
+    outside_adm "$why" export --output /tmp/unread
+    echo $? >/tmp/export.status
+  }) 2>&1 | true || true
+  same 'export --output with its warnings closed early: exit code' 0 "$(cat /tmp/export.status)"
+  same 'export --output with its warnings closed early: the file is there' \
+    '# May include packages that came with the system: its list of original packages could not be looked for.' \
+    "$(head -n 1 /tmp/unread 2>&1)"
   sudo chown root:root /var/log/installer
   sudo chmod 755 /var/log/installer
 

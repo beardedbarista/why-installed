@@ -565,11 +565,13 @@ what is wrong. For missing lists it says to run `sudo apt update`. An existing
 The first of these that fits a package decides where it is. Names are sorted within
 each part, and an empty part is left out.
 
-1. *Tied to this computer*, commented: the boot loaders `grub2`, `grub-pc*`,
-   `grub-efi*`, `grub-gfxpayload-lists`, `shim`, `shim-signed`, `systemd-boot*` and
-   `refind`, and every `linux-*` name except `linux-libc-dev` and `linux-firmware`.
-   On another computer these can remove its boot loader or not be found. One that
-   no repository of Ubuntu's offers has its address shown.
+1. *Tied to this computer*, commented: every name that starts with `grub`,
+   `systemd-boot`, `ubiquity` or `oem-config`; `shim`, `shim-signed`, `refind` and
+   `boot-managed-by-snapd`; and every `linux-*` name except `linux-libc-dev` and
+   `linux-firmware`. On another computer these can remove its boot loader or not
+   be found, or make apt refuse the whole list. One that no repository of Ubuntu's
+   offers has its address shown. The boot names were taken from the packages in
+   Ubuntu 24.04's and 26.04's amd64 indexes that name a boot loader.
 2. *Not found in this computer's lists of Ubuntu packages*, commented: no version
    is in a repository that counts. The address and suite shown are those of the
    installed version's repository, else of any other, else `no repository known`.
@@ -611,18 +613,22 @@ that asks a question freezes. A new machine must update apt's lists first.
   release, has its control characters and line breaks written out, and stays on a
   line that starts with `#`. Text in a note can never become a package to install.
 - **Refresh:** it first saves what apt's logs and the hook's log say, as `why`
-  does. Warnings go to standard error, never into the list.
+  does. Warnings go to standard error, never into the list. One that cannot be
+  written never stops the list.
 - **`--output FILE`:** the list is written to a new temporary file beside the
   target, which is then renamed. A new file can be read only by its owner, since it
   holds notes and folders. A link is followed, so that it stays a link. An existing
   file keeps its permissions. One that may not be written to is refused, and so is
-  anything but a regular file. After an error an existing target is unchanged and
+  anything but a regular file, an empty name, and a file of a group that this
+  account may not give a file to. After an error an existing target is unchanged and
   nothing is left beside it. A run that is killed can leave the temporary file.
 - **Output closed early**, as by `head`: exit 0 and nothing more is said.
 
 **Known limits**
 
 - On another release a name can be missing, and then nothing is installed.
+- A package of a later release that replaces a boot loader under another name
+  would be listed as one to install.
 - A system set up by Ubuntu's newer installer has no list of its original
   packages, so the list also holds packages that came with Ubuntu.
 - An account outside the `adm` group of a system set up by the newer installer
