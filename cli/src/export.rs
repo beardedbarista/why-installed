@@ -281,9 +281,10 @@ fn originals(status: &str, native: &str) -> BTreeSet<String> {
     names
 }
 
-/// Whether the package is a boot loader or a kernel, which belong to one
-/// computer. `ubiquity` and `oem-config` are counted with them: installing
-/// `ubiquity` removes the usual UEFI boot loader.
+/// Whether the package may not suit another computer: a boot loader the list
+/// knows, a kernel, or an installer. Installing `ubiquity` removes the usual
+/// UEFI boot loader, and `nullboot` declares no conflict but can leave apt
+/// failing.
 fn tied(name: &str) -> bool {
     let name = name.split_once(':').map_or(name, |(name, _)| name);
     ["grub", "systemd-boot", "ubiquity", "oem-config"]
@@ -291,7 +292,18 @@ fn tied(name: &str) -> bool {
         .any(|start| name.starts_with(start))
         || matches!(
             name,
-            "shim" | "shim-signed" | "refind" | "boot-managed-by-snapd"
+            "shim"
+                | "shim-signed"
+                | "refind"
+                | "boot-managed-by-snapd"
+                | "nullboot"
+                | "efibootguard"
+                | "extlinux"
+                | "dell-recovery-bootloader"
+                | "ostree-boot"
+                | "palo"
+                | "flash-kernel"
+                | "u-boot-menu"
         )
         || (name.starts_with("linux-") && !matches!(name, "linux-libc-dev" | "linux-firmware"))
 }
@@ -395,7 +407,7 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
         }
     };
     part(
-        vec!["# Tied to this computer: its boot loader or kernel.".to_string()],
+        vec!["# May not suit another computer: boot, kernel and installer packages.".to_string()],
         to_this,
     );
     let mut heading =
@@ -1336,9 +1348,31 @@ mod tests {
             "oem-config",
             "oem-config-gtk",
             "boot-managed-by-snapd:i386",
+            // A boot manager that declares no conflict: on a machine with an
+            // EFI folder its install fails and leaves a protected package.
+            "nullboot",
+            // The other names that are on the list one by one.
+            "efibootguard",
+            "extlinux",
+            "dell-recovery-bootloader",
+            "ostree-boot",
+            "palo",
+            "flash-kernel",
+            "u-boot-menu",
         ];
         let active = [
             "shim-helper",
+            // Tools and harmless files.
+            "efibootmgr",
+            "syslinux",
+            "syslinux-efi",
+            "isolinux",
+            "pxelinux",
+            "u-boot-tools",
+            "u-boot-qemu",
+            "ovmf",
+            "qemu-efi-aarch64",
+            "secureboot-db",
             "shimmer-themes",
             "refind-theme",
             "os-prober",
@@ -1353,7 +1387,7 @@ mod tests {
                 let list = render(&System::default(), &[item(name, ubuntu)], None);
                 let address = if ubuntu { "" } else { " (no repository known)" };
                 let part = format!(
-                    "\n# Tied to this computer: its boot loader or kernel.\n# {name}{address}\n\
+                    "\n# May not suit another computer: boot, kernel and installer packages.\n# {name}{address}\n\
                      #   No install recorded.\n"
                 );
                 assert!(list.ends_with(&part), "{list}");

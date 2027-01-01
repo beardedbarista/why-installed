@@ -165,14 +165,13 @@ On the new machine, install what is not commented out:
 sudo apt-get update && sudo apt-get install $(grep -v '^#' packages.txt)
 ```
 
-Use that exact form. Piped through `xargs`, a package that asks a question freezes.
+Use that exact form. With `xargs`, you cannot answer apt's questions.
 There is no `-y`, because you decide: apt asks before it removes anything, so read
 the REMOVED part before saying yes. It does not always ask before installing.
 
-Commented out are packages that are not in Ubuntu's own repositories, boot loaders
-and kernels, which belong to the old computer, and packages for another
-architecture. The old installer's own `ubiquity` and `oem-config` packages count
-with the boot loaders. Without `--output` the list is printed.
+Commented out are packages that are not in Ubuntu's own repositories, the boot
+loaders it knows, kernels and installers, which may not suit another computer, and
+packages for another architecture. Without `--output` the list is printed.
 
 Things to know before you trust it:
 
@@ -182,6 +181,8 @@ Things to know before you trust it:
   it, so the list holds some of that too, and says so at the top. That installer
   also closes the folder to users outside the `adm` group, and the top line then
   says the list of original packages could not be looked for.
+- The list of boot packages cannot be complete. One under a name it does not know
+  stays in, and apt asks before it removes anything for it.
 - It holds your folders, commands and notes. Read it before you share it.
 - A repository that falsely calls itself Ubuntu is believed.
 

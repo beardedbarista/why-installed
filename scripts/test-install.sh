@@ -1611,7 +1611,7 @@ active() {
 # part_of NAME: the part of the list in `out` that has NAME commented out.
 part_of() {
   awk -v name="$1" '
-    /^# Tied to this computer/ { part = "tied" }
+    /^# May not suit another computer/ { part = "tied" }
     /^# For another architecture/ { part = "foreign" }
     /^# Not found in/ { part = "not found" }
     /^# [^ ]/ && $2 == name { print part }' <<<"$out"
@@ -1674,7 +1674,7 @@ shows_in() {
 listed() {
   awk '
     /^[^#]/ { print }
-    /^# (Tied to|For another|Not found in)/ { commented = 1 }
+    /^# (May not suit|For another|Not found in)/ { commented = 1 }
     commented && /^# [^ ]+( \(.*\))?$/ { print $2 }' <<<"$out" | sort
 }
 

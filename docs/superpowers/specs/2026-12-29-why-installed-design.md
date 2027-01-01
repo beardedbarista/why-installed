@@ -511,7 +511,7 @@ nodejs
 # Note: office printer
 printer-driver-cups-pdf
 
-# Tied to this computer: its boot loader or kernel.
+# May not suit another computer: boot, kernel and installer packages.
 # linux-headers-6.8.0-49-generic
 #   2026-02-07 11:05 | apt install linux-headers-6.8.0-49-generic | folder unknown
 
@@ -565,13 +565,17 @@ what is wrong. For missing lists it says to run `sudo apt update`. An existing
 The first of these that fits a package decides where it is. Names are sorted within
 each part, and an empty part is left out.
 
-1. *Tied to this computer*, commented: every name that starts with `grub`,
-   `systemd-boot`, `ubiquity` or `oem-config`; `shim`, `shim-signed`, `refind` and
-   `boot-managed-by-snapd`; and every `linux-*` name except `linux-libc-dev` and
+1. *May not suit another computer*, commented: the boot loaders it knows, kernels
+   and installers. That is every name that starts with `grub`, `systemd-boot`,
+   `ubiquity` or `oem-config`; `shim`, `shim-signed`, `refind`,
+   `boot-managed-by-snapd`, `nullboot`, `efibootguard`, `extlinux`,
+   `dell-recovery-bootloader`, `ostree-boot` and `palo`; for other processors,
+   `flash-kernel` and `u-boot-menu`; and every `linux-*` name except `linux-libc-dev` and
    `linux-firmware`. On another computer these can remove its boot loader or not
    be found, or make apt refuse the whole list. One that no repository of Ubuntu's
    offers has its address shown. The boot names were taken from the packages in
-   Ubuntu 24.04's and 26.04's amd64 indexes that name a boot loader.
+   Ubuntu 24.04's and 26.04's amd64 indexes that name a boot loader, and from their
+   descriptions.
 2. *Not found in this computer's lists of Ubuntu packages*, commented: no version
    is in a repository that counts. The address and suite shown are those of the
    installed version's repository, else of any other, else `no repository known`.
@@ -611,8 +615,8 @@ asks, so read the REMOVED part before saying yes. It does not always ask before
 installing: when nothing is removed and it installs as many packages as the command
 names, it goes on, even if some of them are others than those named.
 
-The names go on the command line, not through `xargs`: with `xargs sudo`, a package
-that asks a question freezes. A new machine must update apt's lists first.
+The names go on the command line, not through `xargs`: with `xargs`, you cannot
+answer apt's questions. A new machine must update apt's lists first.
 
 - **Safety:** every text from outside, such as a command, folder, note, address or
   release, has its control characters and line breaks written out, and stays on a
@@ -632,8 +636,9 @@ that asks a question freezes. A new machine must update apt's lists first.
 **Known limits**
 
 - On another release a name can be missing, and then nothing is installed.
-- A package of a later release that replaces a boot loader under another name
-  would be listed as one to install.
+- The list of boot packages cannot be complete: one under a name that is not on it
+  stays a package to install. If installing it would remove something, apt asks
+  first.
 - A system set up by Ubuntu's newer installer has no list of its original
   packages, so the list also holds packages that came with Ubuntu.
 - An account outside the `adm` group of a system set up by the newer installer
