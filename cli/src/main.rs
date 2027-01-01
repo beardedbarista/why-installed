@@ -4,6 +4,7 @@ mod apt_log;
 mod args;
 mod clean;
 mod error;
+mod export;
 mod import;
 #[cfg(test)]
 mod random;
@@ -44,9 +45,10 @@ Usage:
   why-installed why PACKAGE [--note TEXT]
                           say when a package was installed, with which
                           command and from which folder, and keep a note on it
+  why-installed export [--output FILE]
+                          list the packages you chose, with why, to set up a
+                          new machine; without --output, print the list
   why-installed help      show this text
-
-`export` is not built yet.
 ";
 
 fn main() -> ExitCode {
@@ -162,6 +164,14 @@ fn run(
         .into());
     }
     match command {
+        Command::Help => Ok(0),
+        Command::Export { output } => export::run(
+            &paths(name, env)?,
+            output.as_deref(),
+            &system::Host,
+            out,
+            err,
+        ),
         Command::Why { package, note } => why::run(
             &paths(name, env)?,
             package.as_deref(),
@@ -173,10 +183,6 @@ fn run(
         Command::Import => {
             import(&paths(name, env)?, out, err)?;
             Ok(0)
-        }
-        Command::Export { .. } | Command::Help => {
-            writeln!(err, "why-installed: `{name}` is not built yet")?;
-            Ok(FAILED)
         }
     }
 }
@@ -190,6 +196,7 @@ fn paths(command: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Paths,
             .map(|home| home.join(".bash_history"))
             .unwrap_or_default(),
         database: database_path(command, env("XDG_DATA_HOME"), env("HOME"))?,
+        installer_status: "/var/log/installer/initial-status.gz".into(),
     })
 }
 
@@ -243,7 +250,11 @@ mod tests {
             let (code, out, err) = ran(&[help], 0, "/nowhere");
             assert_eq!((code, err.as_str()), (0, ""), "{help}");
             assert!(out.contains("why-installed import"), "{out}");
-            assert!(out.contains("not built yet"), "{out}");
+            assert!(
+                out.contains("why-installed export [--output FILE]"),
+                "{out}"
+            );
+            assert!(!out.contains("not built yet"), "{out}");
         }
         let (code, out, err) = ran(&[], 1000, "/nowhere");
         assert_eq!((code, out.as_str()), (2, ""));
@@ -251,15 +262,8 @@ mod tests {
     }
 
     #[test]
-    fn says_what_is_not_built() {
-        let (code, out, err) = ran(&["export"], 1000, "/nowhere");
-        assert_eq!((code, out.as_str()), (2, ""));
-        assert!(err.contains("not built yet"), "{err}");
-    }
-
-    #[test]
     fn names_the_command_that_needs_home() {
-        for command in [&["why"][..], &["why", "jq"], &["import"]] {
+        for command in [&["why"][..], &["why", "jq"], &["import"], &["export"]] {
             let (code, _, err) = ran(command, 1000, "sam");
             assert_eq!(code, 2);
             let named = format!("cannot run `why-installed {}`: HOME", command[0]);
@@ -271,7 +275,14 @@ mod tests {
     fn refuses_root_before_touching_a_file() {
         let scratch = Scratch::new();
         let home = scratch.path().to_str().unwrap();
-        for command in [&["import"][..], &["why"], &["why", "jq", "--note", "x"]] {
+        let written = scratch.path().join("list").display().to_string();
+        let export = ["export", "--output", &written];
+        for command in [
+            &["import"][..],
+            &["why"],
+            &["why", "jq", "--note", "x"],
+            &export,
+        ] {
             let (code, out, err) = ran(command, 0, home);
             assert_eq!((code, out.as_str()), (2, ""));
             assert!(err.contains("root"), "{err}");

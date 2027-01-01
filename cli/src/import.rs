@@ -23,6 +23,9 @@ pub struct Paths {
     /// Empty if there is no home folder to find it in.
     pub bash_history: PathBuf,
     pub database: PathBuf,
+    /// The packages the system was installed with, if the installer listed
+    /// them.
+    pub installer_status: PathBuf,
 }
 
 /// What an import did.
@@ -1828,6 +1831,7 @@ mod tests {
             hook_log: scratch.path().join("hook.log"),
             bash_history: scratch.path().join("bash_history"),
             database: scratch.path().join("data/why.db"),
+            installer_status: std::path::PathBuf::new(),
         }
     }
 
@@ -2190,6 +2194,7 @@ mod tests {
             hook_log: folder.join("hook.log"),
             bash_history: folder.join("bash_history"),
             database: folder.join("data/why.db"),
+            installer_status: std::path::PathBuf::new(),
         };
         let mut store = Store::open(&paths.database).unwrap();
         let report = import_all(&mut store, &paths, &names(&[])).unwrap();
@@ -2755,6 +2760,7 @@ mod tests {
                     hook_log: scratch.path().join("hook.log"),
                     bash_history: scratch.path().join("bash_history"),
                     database: scratch.path().join("why.db"),
+                    installer_status: std::path::PathBuf::new(),
                 };
                 let mut kept = Store::open(&paths.database).unwrap();
                 let mut look = 0_u32;

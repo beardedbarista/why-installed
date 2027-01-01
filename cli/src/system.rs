@@ -3,11 +3,15 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
+use std::panic;
 use std::path::Path;
 use std::process::Command;
+use std::thread;
 
 use crate::clean::clean;
 use crate::error::{Cause, Error};
+use crate::export::Computer;
 
 /// The names of the packages that are installed now, without architectures.
 /// One that was removed but left its configuration behind is not installed.
@@ -65,6 +69,88 @@ pub fn read_maybe_gzip(path: &Path) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// The names `apt-mark` calls manual, with the architecture if it is not the
+/// computer's own.
+///
+/// # Errors
+///
+/// If `apt-mark` cannot be run or does not succeed.
+pub fn manual_packages() -> Result<BTreeSet<String>, Error> {
+    let listing = run("apt-mark", &[OsStr::new("showmanual")])?;
+    let listing = String::from_utf8_lossy(&listing);
+    Ok(listing.lines().map(str::to_string).collect())
+}
+
+/// What `apt-cache policy` says about the packages, or about the repositories
+/// if none is named.
+///
+/// # Errors
+///
+/// If `apt-cache` cannot be run or does not succeed.
+pub fn policy(names: &[&str]) -> Result<String, Error> {
+    let mut args = vec![OsStr::new("policy")];
+    args.extend(names.iter().map(OsStr::new));
+    let said = run("apt-cache", &args)?;
+    Ok(String::from_utf8_lossy(&said).into_owned())
+}
+
+/// The architecture of this computer, as dpkg names it.
+///
+/// # Errors
+///
+/// If `dpkg` cannot be run or does not succeed.
+pub fn architecture() -> Result<String, Error> {
+    let said = run("dpkg", &[OsStr::new("--print-architecture")])?;
+    Ok(String::from_utf8_lossy(&said).trim().to_string())
+}
+
+/// The content of a file as [`read_maybe_gzip`] gives it, or `None` if there
+/// is no such file.
+///
+/// # Errors
+///
+/// If it is there and cannot be read or unpacked.
+pub fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match fs::File::open(path) {
+        Ok(_) => read_maybe_gzip(path).map(Some),
+        Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(None),
+        Err(cause) => Err(Error::File {
+            path: path.to_path_buf(),
+            cause: cause.into(),
+        }),
+    }
+}
+
+/// This computer, as `export` asks it.
+pub struct Host;
+
+impl Computer for Host {
+    fn os_release(&self) -> Result<String, Error> {
+        let text = read_if_there(Path::new("/etc/os-release"))?.unwrap_or_default();
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    }
+
+    fn manual_and_sources(&self) -> Result<(BTreeSet<String>, String), Error> {
+        // Side by side: each takes apt a while.
+        thread::scope(|scope| {
+            let manual = scope.spawn(manual_packages);
+            let sources = policy(&[]);
+            let manual = manual
+                .join()
+                .unwrap_or_else(|stop| panic::resume_unwind(stop));
+            Ok((manual?, sources?))
+        })
+    }
+
+    fn policy(&self, names: &[&str]) -> Result<String, Error> {
+        policy(names)
+    }
+
+    fn architecture(&self) -> Result<String, Error> {
+        architecture()
+    }
+}
+
 /// The states of a package that is installed. One that waits for triggers, its
 /// own or another's, is.
 const INSTALLED: &[&str] = &["installed", "triggers-awaited", "triggers-pending"];
@@ -108,7 +194,11 @@ mod tests {
     use std::ffi::OsStr;
     use std::process::Command;
 
-    use super::{apt_why, installed_names, installed_packages, is_installed, read_maybe_gzip, run};
+    use super::{
+        Host, apt_why, installed_names, installed_packages, is_installed, read_if_there,
+        read_maybe_gzip, run,
+    };
+    use crate::export::Computer;
     use crate::scratch::Scratch;
 
     #[test]
@@ -212,6 +302,38 @@ mod tests {
         );
         let packed = scratch.path().join("-n odd.1.gz");
         assert_eq!(read_maybe_gzip(&packed).unwrap(), content);
+    }
+
+    /// The test image is a real Ubuntu without apt's lists.
+    #[test]
+    fn asks_apt_for_the_export() {
+        let computer = Host;
+        assert!(computer.os_release().unwrap().contains("UBUNTU_CODENAME="));
+        assert_eq!(computer.architecture().unwrap(), "amd64");
+        let (manual, sources) = computer.manual_and_sources().unwrap();
+        assert!(manual.contains("jq"), "{manual:?}");
+        assert!(sources.starts_with("Package files:\n"), "{sources}");
+        let said = computer.policy(&["jq", "dpkg"]).unwrap();
+        assert!(
+            said.contains("\njq:\n") || said.starts_with("jq:\n"),
+            "{said}"
+        );
+        assert!(said.contains(" *** "), "{said}");
+    }
+
+    #[test]
+    fn tells_a_missing_file_from_one_it_cannot_read() {
+        let scratch = Scratch::new();
+        let missing = scratch.path().join("initial-status.gz");
+        assert_eq!(read_if_there(&missing).unwrap(), None);
+        let plain = scratch.write("there", "x");
+        assert_eq!(read_if_there(&plain).unwrap(), Some(b"x".to_vec()));
+        // Not a folder on the way, and damaged content.
+        let damaged = scratch.write("damaged.gz", "this is not gzip");
+        for path in [plain.join("below"), damaged] {
+            let error = read_if_there(&path).unwrap_err().to_string();
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+        }
     }
 
     #[test]

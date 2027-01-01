@@ -167,14 +167,26 @@ pub fn render(answer: &Answer) -> String {
 
 /// The packages that one run of apt installed.
 struct Block<'a> {
+    /// Its time, command and folder are those of the run.
     first: &'a Dated,
-    folder: Option<&'a str>,
     /// Apt logged an error for it.
     failed: bool,
     /// Where each name is in `packages`.
     places: BTreeMap<&'a str, usize>,
     /// Each name once, and whether it was automatic.
     packages: Vec<(&'a str, Option<bool>)>,
+}
+
+/// One line on a run of apt: its time, command and folder, after `label`.
+#[must_use]
+pub fn diary_line(row: &Dated, label: &str, failed: bool) -> String {
+    format!(
+        "{} | {label}{} | folder {}{}",
+        or_unknown(row.shown.as_deref()),
+        or_unknown(row.install.command.as_deref()),
+        or_unknown(row.install.folder.as_deref()),
+        if failed { " | error" } else { "" },
+    )
 }
 
 /// Every install, one block for each run, in the order of the rows. A row from
@@ -207,7 +219,6 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
         if place == blocks.len() {
             blocks.push(Block {
                 first: row,
-                folder: install.folder.as_deref(),
                 failed: false,
                 places: BTreeMap::new(),
                 packages: Vec::new(),
@@ -226,13 +237,7 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
 
     let mut lines = Vec::new();
     for block in blocks {
-        lines.push(format!(
-            "{} | {} | folder {}{}",
-            or_unknown(block.first.shown.as_deref()),
-            or_unknown(block.first.install.command.as_deref()),
-            or_unknown(block.folder),
-            if block.failed { " | error" } else { "" },
-        ));
+        lines.push(diary_line(block.first, "", block.failed));
         let (came, asked): (Vec<_>, Vec<_>) = block
             .packages
             .iter()
@@ -256,7 +261,11 @@ pub fn render_diary(rows: &[Dated], notes: &BTreeMap<String, String>) -> String 
 
 /// The row with its time as it is shown: apt's own text without the seconds,
 /// or the time of a bash history row in the computer's zone.
-fn dated(store: &Store, install: Install) -> Result<Dated, Error> {
+///
+/// # Errors
+///
+/// If the database fails.
+pub fn dated(store: &Store, install: Install) -> Result<Dated, Error> {
     let shown = match (install.source, &install.local_time, install.time) {
         (Source::AptLog, Some(local), _) => store
             .read_as_utc(local)?
@@ -1041,6 +1050,7 @@ End-Date: 2026-03-14  10:20:40
                 hook_log: scratch.write("hook.log", ""),
                 bash_history: scratch.write(".bash_history", "apt install jq\n"),
                 database: scratch.path().join("why.db"),
+                installer_status: std::path::PathBuf::new(),
             };
             Machine {
                 scratch,
