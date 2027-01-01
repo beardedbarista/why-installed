@@ -13,7 +13,7 @@ Apt does keep its own log, but it throws it out after about a year and never
 mentions which project you were working on. The end goal is a short package list,
 with reasons, so you can set up a new machine without playing detective.
 
-> **Work in progress.** It takes notes and answers questions. It can't write your package list yet.
+> **Work in progress.** It takes notes, answers questions and writes your package list. A test that rebuilds a whole machine from the list is still to come.
 
 ## Status
 
@@ -28,8 +28,8 @@ with reasons, so you can set up a new machine without playing detective.
 | SQLite database | Done |
 | `why-installed import` | Done |
 | `why-installed why` | Done |
-| `why-installed export` | Next |
-| Full test from install to a rebuilt machine | Planned |
+| `why-installed export` | Done |
+| Full test from install to a rebuilt machine | Next |
 
 The [design](docs/superpowers/specs/2026-12-29-why-installed-design.md) and the
 [build plan](docs/superpowers/plans/2026-12-29-why-installed.md) explain each part.
@@ -141,6 +141,7 @@ dist/why-installed export --output packages.txt
 ```
 
 It lists the packages you chose yourself, each with when, how, where and your note.
+Like `why`, it first reads apt's logs and the hook's log.
 An invented, shortened example:
 
 ```

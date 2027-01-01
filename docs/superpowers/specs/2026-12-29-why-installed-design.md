@@ -632,6 +632,8 @@ that asks a question freezes. A new machine must update apt's lists first.
   formatted USB stick, gets the permissions that the system gives every file there.
 - A replaced `--output` file belongs to whoever ran the command, with the same
   group and permissions. Other hard links to the old file keep the old list.
+- An access control list or other extended attribute of a replaced `--output` file
+  is lost. With such a list, its group can then get what the list's mask allowed.
 
 ### Exit codes
 
@@ -772,6 +774,23 @@ On Ubuntu 24.04 alone:
 - The container needs the `SYS_PTRACE` capability. Without it, the hook wrote
   nothing. Checks made by hand, not by `make test-install`, showed why: root could
   not read the folder or program of `apt` or of any process above it.
+
+`export`, on both releases, with a list of original packages made by the test:
+
+- It left uncommented only what Ubuntu's own repositories of that release offer,
+  with a stranger's repository labelled `Ubuntu`, one saying `o=Ubuntu` without a
+  version, a proposed suite, the focal archive, a local package, an i386 package, a
+  `linux-*` package and a boot loader also present. `apt-get install -s` took those
+  names.
+- The install command of the top lines, run by a user with sudo at a
+  pseudo-terminal, let a package ask its question in the dialog and got the answer.
+- With apt's lists missing, or only the main suite's, it wrote nothing.
+- A run took about 0.9 seconds, best of 5, in the container.
+
+Not tried: a rebuild of another machine from a list, Ubuntu Pro switched on, a real
+PPA, phased updates, two exports at once, a machine upgraded from an older release,
+a system set up by the newer installer, `--output` onto a file system without
+permissions, and derivatives of Ubuntu.
 
 **Confirmed by `make check`:** the check image builds, and Rust 1.99.1 builds
 everything on the Ubuntu 24.04 base.
