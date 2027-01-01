@@ -1703,6 +1703,12 @@ install_line() {
   sed -n 's/^# Install: //p' <<<"$1" | sed 's|THIS_FILE|/tmp/names|' >/tmp/names.sh
 }
 
+# cut_update: takes `apt update` off the command in the file, where no source has
+# changed since the last one. The rest stays as the list printed it.
+cut_update() {
+  sed -i 's/^sudo apt update && //' "${1-/tmp/names.sh}"
+}
+
 # run_line [ANSWER]: runs it, with ANSWER or nothing for apt to read. Sets
 # `status` and `out`.
 run_line() {
@@ -1735,9 +1741,11 @@ check_not_installed() {
   done
 }
 
-# check_missing LIST NAME: the command of LIST on NAME fails and names it.
+# check_missing LIST NAME [whole]: the command of LIST on NAME fails and names
+# it. With `whole`, its update is run too.
 check_missing() {
   install_line "$1" "$2"
+  [[ ${3-} == whole ]] || cut_update
   run_line
   same "$2, missing: exit code" 100 "$status"
   shows "$2, missing: apt says so" "Unable to locate package $2"
@@ -1746,13 +1754,17 @@ check_missing() {
 # missing_names LIST: what the command of LIST does with names that no
 # repository has, though apt or apt-get could take them for others.
 missing_names() {
-  local pair name other status out
+  # The sources can have changed since the last update: the first command is the
+  # whole one.
+  local pair name other status out whole=whole
   # Each missing name, and a package that apt-get takes it to match.
   for pair in 't-zr1.0 t-zr1.0-other' 't-zq++1 t-zqq1'; do
     read -r name other <<<"$pair"
-    check_missing "$1" "$name"
+    check_missing "$1" "$name" "$whole"
+    whole=
     check_not_installed "$name, missing" "$other"
     # The check bites, and so the design says not to use apt-get.
+    cut_update
     sed -i 's/sudo apt install/sudo apt-get install/' /tmp/names.sh
     run_line
     same "$name, with apt-get: exit code" 0 "$status"
@@ -1764,12 +1776,16 @@ missing_names() {
   check_missing "$1" t-zqplain+:native
   check_not_installed 't-zqplain+:native, missing' t-zqplain
   install_line "$1" t-zqplain+
+  cut_update
+  same 'the command without its update' \
+    "sudo apt install \$(grep -v '^#' /tmp/names)" "$(cat /tmp/names.sh)"
   run_line
   same 'without :native: exit code' 0 "$status"
   check_installed 'without :native, apt installs the shorter name' t-zqplain
   check_missing "$1" t-zqplain-:native
   check_installed 't-zqplain-:native, missing' t-zqplain
   install_line "$1" t-zqplain-
+  cut_update
   run_line
   shows 'without :native, apt would remove the shorter name' 'ontinue? [Y/n]'
   quietly sudo apt-get remove -y t-zqplain
@@ -1782,6 +1798,7 @@ missing_names() {
 
   # A renamed package: only the new one provides the old name.
   install_line "$1" t-zqold
+  cut_update
   run_line
   same 'a renamed package: exit code' 0 "$status"
   check_installed 'a renamed package: the new one' t-zqnew
@@ -1793,8 +1810,9 @@ all_installed() {
   dpkg-query -W -f '${db:Status-Status} ${binary:Package}\n' | grep '^installed ' | sort
 }
 
-# plus_names: a list written by `export`, with names that end in + or -,
-# installs exactly those, and apt marks them as chosen.
+# plus_names [updated]: a list written by `export`, with names that end in + or
+# -, installs exactly those, and apt marks them as chosen. With `updated`, no
+# source has changed since the last whole command.
 plus_names() {
   local status out list chosen before what plain
   what="names that end in + or -, foreign architectures: $(dpkg --print-foreign-architectures | paste -sd ' ')"
@@ -1814,6 +1832,7 @@ plus_names() {
   # The whole list, as a person would install it, and yes if apt asks.
   printf '%s\n' "$list" >/tmp/plus-list
   sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/plus-list|' >/tmp/names.sh
+  [[ ${1-} != updated ]] || cut_update
   run_line y
   same "$what: exit code" 0 "$status"
   check_installed "$what" minisat+ t-zm- t-zx+ t-zy t-zy+
@@ -1823,7 +1842,8 @@ plus_names() {
   quietly sudo apt-get purge -y t-zx+ t-zy t-zy+ t-zm- minisat+
 }
 
-# Removes all that is of i386, and i386 itself, as on a new machine.
+# Removes all that is of i386, and i386 itself, as on a new machine. The next
+# command from a list, run whole, updates apt's lists.
 forget_i386() {
   local packages
   mapfile -t packages < <(dpkg-query -W -f '${binary:Package}\n' | grep ':i386$')
@@ -1831,7 +1851,6 @@ forget_i386() {
   ((${#packages[@]} == 0)) ||
     quietly sudo apt-get purge -y --allow-remove-essential "${packages[@]}"
   quietly sudo dpkg --remove-architecture i386
-  quietly sudo apt-get update
 }
 
 # another_architecture LIST HEADING NAME: on a machine without i386, following
@@ -1845,7 +1864,9 @@ another_architecture() {
   awk -v start="$2" 'index($0, start) == 1 { on = 1 } /^$/ { on = 0 }
     on && /^#   sudo /' <<<"$1" | sed 's/^# *//' >/tmp/architecture.sh
   quietly bash -e /tmp/architecture.sh || fail "$what" 'the commands to work' "$(cat /tmp/architecture.sh)"
+  # The list's commands have just updated.
   install_line "$1" "$3"
+  cut_update
   run_line
   same "$what, after the commands of the list: exit code" 0 "$status"
   check_installed "$what, after the commands of the list" "$3"
@@ -2147,7 +2168,9 @@ libjq1" "$(block libjq1)"
     fi
   done
 
-  # A list that holds another boot loader: apt says what goes, and asks.
+  # A list that holds another boot loader: apt says what goes, and asks. The
+  # sources are as they were, so without the update.
+  cut_update /tmp/install.sh
   quietly sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y grub-pc
   printf '%s\ngrub-xen\n' "$list" >/tmp/install-list
   answer_apt n
@@ -2254,7 +2277,7 @@ libjq1" "$(block libjq1)"
   plus_names
   forget_i386
   missing_names "$list"
-  plus_names
+  plus_names updated
 }
 
 case "${1-}" in
