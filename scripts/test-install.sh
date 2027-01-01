@@ -1874,6 +1874,9 @@ libjq1" "$(block libjq1)"
     "$(head -n 1 <<<"$out")"
   same 'a closed folder, outside adm: every chosen package is listed' \
     "$(apt-mark showmanual | sort)" "$(listed)"
+  same 'a closed folder, outside adm: the warning about the hook log' \
+    'why-installed: warning: cannot read /var/log/why-installed/hook.log, so folders will be unknown: Permission denied (os error 13)' \
+    "$(cat /tmp/export.err)"
   sudo chown root:root /var/log/installer
   sudo chmod 755 /var/log/installer
 
@@ -1910,6 +1913,61 @@ libjq1" "$(block libjq1)"
       fail 'the install command' "$package installed" "$(tail -n 20 "$terminal")"
     fi
   done
+
+  # A held package is a chosen one like any other.
+  run_export
+  local before=$out
+  quietly sudo apt-mark hold hello
+  run_export
+  same 'a held package: the same list' "$before" "$out"
+  quietly sudo apt-mark unhold hello
+
+  # Two at once to one file: each succeeds, and the file is one whole list.
+  local round first second bad=0
+  mkdir -p /tmp/both
+  for round in {1..10}; do
+    (cd /tmp && "$why" export --output /tmp/both/list) &
+    first=$!
+    (cd /tmp && "$why" export --output /tmp/both/list) &
+    second=$!
+    wait "$first" || bad=$((bad + 1))
+    wait "$second" || bad=$((bad + 1))
+    [[ $(cat /tmp/both/list) == "$before" ]] || bad=$((bad + 1))
+  done
+  same 'two exports at once: failures in 10 rounds' 0 "$bad"
+  same 'two exports at once: nothing else is left' list "$(ls -A /tmp/both)"
+
+  # A folder name with line ends, as the hook records it, stays in its comment.
+  local odd=$'/home/sam/web/odd\nevil-package\rmore'
+  mkdir -p "$odd"
+  quietly sudo apt-get remove -y hello
+  (cd "$odd" && quietly sudo apt-get install -y hello)
+  run_export
+  shows 'a folder name with line ends: written out' 'folder /home/sam/web/odd\nevil-package\rmore'
+  same 'a folder name with line ends: the same active packages' \
+    "$(active <<<"$before")" "$(active <<<"$out")"
+
+  # Passwords and tokens in the address of a source are not shown.
+  offer secret secret 1
+  publish secret Origin=Example
+  offer token token 1
+  publish token Origin=Example
+  sudo rm /etc/apt/sources.list.d/secret.list /etc/apt/sources.list.d/token.list
+  printf '%s\n' \
+    'deb [trusted=yes] http://kim:pa55word@127.0.0.1:8765/secret ./' \
+    'deb [trusted=yes] http://t0ken@127.0.0.1:8765/token ./' |
+    sudo tee /etc/apt/sources.list.d/private.list >/dev/null
+  python3 -I -m http.server 8765 --bind 127.0.0.1 --directory "$repos" >/tmp/http.log 2>&1 &
+  local server=$!
+  sleep 2
+  quietly sudo apt-get update
+  quietly sudo apt-get install -y t-secret t-token
+  run_export
+  kill "$server"
+  shows 'a password in an address is left out' '# t-secret (http://127.0.0.1:8765/secret ./)'
+  shows 'a token in an address is left out' '# t-token (http://127.0.0.1:8765/token ./)'
+  same 'no password or token in the list or the warnings' 0 \
+    "$(grep -cE 'pa55word|t0ken|kim:' <<<"$out$err")"
 }
 
 case "${1-}" in
