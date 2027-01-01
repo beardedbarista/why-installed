@@ -496,24 +496,142 @@ unknown | apt install jq | folder unknown
 ### export
 
 ```
-# 2026-01-20 | apt install cups printer-driver-cups-pdf | folder unknown
+# Made by why-installed on Ubuntu 24.04. Use it on the same release:
+# apt installs nothing at all if one name is not found.
+# Install: sudo apt-get update && sudo apt-get install -y $(grep -v '^#' THIS_FILE)
+
+# 2026-02-05 08:30 | came along with: apt install jq | folder unknown
+libjq1
+
+# 2026-02-03 14:40 | apt install nodejs | folder /home/alex/shop
+# Installed here from https://deb.nodesource.com/node_22.x nodistro. Without that source, this installs Ubuntu's version.
+nodejs
+
+# 2026-01-20 09:12 | apt install cups printer-driver-cups-pdf | folder unknown
 # Note: office printer
 printer-driver-cups-pdf
 
-# Not in Ubuntu's repositories. Add the source first.
-# terraform (https://apt.releases.hashicorp.com)
+# Tied to this computer: its boot loader or kernel.
+# linux-headers-6.8.0-49-generic
+#   2026-02-07 11:05 | apt install linux-headers-6.8.0-49-generic | folder unknown
+
+# For another architecture. First run these, then install them by name:
+#   sudo dpkg --add-architecture i386
+#   sudo apt-get update
+# libexample1:i386
+#   2026-02-10 16:22 | apt install libexample1:i386 | folder unknown
+
+# Not found in this computer's lists of Ubuntu packages. Add the source first, if one is shown.
 # example-editor (no repository known)
+#   No install recorded.
+# terraform (https://apt.releases.hashicorp.com noble)
+#   2026-03-01 10:03 | apt install terraform | folder /home/alex/infra
+#   Note: work servers
 ```
 
-- **Included:** packages from `apt-mark showmanual`, minus those in
-  `/var/log/installer/initial-status.gz`. If that file is missing, include them
-  all and say so at the top.
-- **Active lines:** packages for which some version comes from a repository that
-  `apt-cache policy` labels `o=Ubuntu`. Everything else is commented out with
-  its address, if known.
-- **Safety:** notes and commands are flattened to one line, so text in a note can
-  never become a package to install.
-- **Use:** `grep -v '^#' packages.txt | xargs sudo apt-get install -y`
+The lines that do not start with `#` are the packages to install, and blank lines.
+
+**What is in the list**
+
+- The packages from `apt-mark showmanual`, minus those in
+  `/var/log/installer/initial-status.gz`, by name and architecture. Each appears
+  once. With none left, the list is its top lines alone.
+- If that file is missing, all are included, and the first line says `# May include
+  packages that came with the system: its list of original packages is missing.` If
+  it is there but cannot be read or unpacked, or lists no package, nothing is
+  written.
+
+**Which repositories count as Ubuntu's**
+
+A repository counts if `apt-cache policy` shows it with `o=Ubuntu`, some `v=`, `n=`
+equal to `UBUNTU_CODENAME` from `/etc/os-release`, and an `a=` that does not end in
+`-proposed`. The label alone is not enough: an older release and the debug symbol
+repository say `o=Ubuntu` too, and their packages would not install. Ubuntu Pro
+uses other labels.
+
+If none that counts has `a=` equal to the code name, which is the main suite, or
+the code name is unknown, apt's lists are missing or incomplete and every package
+would look unknown. Nothing is written, the exit code is 2, and the message says
+what is wrong. For missing lists it says to run `sudo apt update`. An existing
+`--output` file stays as it was.
+
+**The parts**
+
+The first of these that fits a package decides where it is. Names are sorted within
+each part, and an empty part is left out.
+
+1. *Tied to this computer*, commented: the boot loaders `grub2`, `grub-pc*`,
+   `grub-efi*`, `grub-gfxpayload-lists`, `shim`, `shim-signed`, `systemd-boot*` and
+   `refind`, and every `linux-*` name except `linux-libc-dev` and `linux-firmware`.
+   On another computer these can remove its boot loader or not be found. One that
+   no repository of Ubuntu's offers has its address shown.
+2. *Not found in this computer's lists of Ubuntu packages*, commented: no version
+   is in a repository that counts. The address and suite shown are those of the
+   installed version's repository, else of any other, else `no repository known`.
+3. *For another architecture*, commented: apt finds none of these until the
+   architecture is added.
+4. *Active:* the rest.
+
+An active package whose installed version is in a listed repository, and in none of
+Ubuntu's, such as Firefox or Node.js from their makers, gets a line that says so.
+Not if that repository is Ubuntu Pro's (`UbuntuESM*`). If the installed version is
+in no repository, nothing is said: it may only be an older version of Ubuntu's.
+
+**What each package says**
+
+- The latest recorded install of its architecture, by the rules of *Which rows
+  count*: date and time, command and folder as in the diary, and ` | error` if apt
+  logged one. A package that came along shows `came along with: COMMAND`.
+- `No install recorded.` if there is none.
+- `Note: TEXT` if there is a note.
+
+A commented package has its name first and these lines after it, indented. The
+latest install is not always why a package is here: if it first came along with
+another and was chosen later, apt logs nothing new.
+
+**Top lines**
+
+The system and release are `NAME` and `VERSION_ID` from `/etc/os-release`, each
+`unknown` if missing. Then that one missing name stops everything, and the install
+command. The list holds no date of its own, so the same data gives the same file.
+
+```
+sudo apt-get update && sudo apt-get install -y $(grep -v '^#' FILE)
+```
+
+The names go on the command line, not through `xargs`: with `xargs sudo`, a package
+that asks a question freezes. A new machine must update apt's lists first.
+
+- **Safety:** every text from outside, such as a command, folder, note, address or
+  release, has its control characters and line breaks written out, and stays on a
+  line that starts with `#`. Text in a note can never become a package to install.
+- **Refresh:** it first saves what apt's logs and the hook's log say, as `why`
+  does. Warnings go to standard error, never into the list.
+- **`--output FILE`:** the list is written to a new temporary file beside the
+  target, which is then renamed. A new file can be read only by its owner, since it
+  holds notes and folders. A link is followed, so that it stays a link. An existing
+  file keeps its permissions. One that may not be written to is refused, and so is
+  anything but a regular file. After an error an existing target is unchanged and
+  nothing is left beside it. A run that is killed can leave the temporary file.
+- **Output closed early**, as by `head`: exit 0 and nothing more is said.
+
+**Known limits**
+
+- On another release a name can be missing, and then nothing is installed.
+- A system set up by Ubuntu's newer installer has no list of its original
+  packages, so the list also holds packages that came with Ubuntu.
+- An original package that was removed and later chosen again is left out.
+- A repository that falsely calls itself Ubuntu is believed.
+- The list shows folders, commands and notes: look through it before sharing it.
+- Notes on packages that are not in the list, such as original, automatic or
+  removed ones, are not exported.
+- A token inside the path of an address would be shown.
+- If universe or multiverse is switched off on the new machine, their names are not
+  found there.
+- A new `--output` file on a file system without permissions, such as a FAT
+  formatted USB stick, gets the permissions that the system gives every file there.
+- A replaced `--output` file belongs to whoever ran the command, with the same
+  group and permissions. Other hard links to the old file keep the old list.
 
 ### Exit codes
 
@@ -607,7 +725,10 @@ Code is written test-first.
   odd folder names.
 - **Import:** running it twice gives the same database.
 - **Unknown values:** a test for each fact that can be missing.
-- **Export:** a note containing a newline and a package name stays a comment.
+- **Export:** a note containing a newline and a package name stays a comment, and
+  random notes, commands, folders and addresses leave only package names
+  uncommented. Real apt (install test): which packages are commented, that apt
+  accepts the others, and that the install command lets a package ask.
 - **Hook safety (install test):** apt still succeeds when the hook is missing,
   crashes or hangs.
 - **Matching:** random histories with known truth, looked at after every event, and

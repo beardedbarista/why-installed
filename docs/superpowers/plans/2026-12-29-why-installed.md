@@ -388,37 +388,20 @@ error are marked (database version 2), and a few messages are clearer.
 
 ### Task 9: `export`
 
-**Files:** Create `cli/src/export.rs`; modify `cli/src/system.rs`, `cli/src/main.rs`.
+**Files:** Create `cli/src/export.rs`; modify `cli/src/system.rs`, `cli/src/import.rs` (only `Paths`), `cli/src/why.rs` (only to share its line format), `cli/src/main.rs`, `scripts/test-install.sh`, `scripts/plants.sh`.
 
-**Interfaces:**
-- Consumes: `read_maybe_gzip`, `Store`.
-- Produces:
-
-```rust
-// import.rs: `Paths` gains `installer_status: PathBuf`
-// system.rs
-pub fn manual_packages() -> Result<BTreeSet<String>, Error>;     // apt-mark showmanual
-// export.rs
-pub enum Origin { Ubuntu, Other(String), Unknown }
-pub fn ubuntu_sources(policy: &str) -> BTreeSet<String>;   // from `apt-cache policy`
-pub fn origins(policy: &str, ubuntu: &BTreeSet<String>) -> BTreeMap<String, Origin>; // from `apt-cache policy PKG...`
-pub fn chosen(manual: &BTreeSet<String>, original: Option<&BTreeSet<String>>) -> BTreeSet<String>;
-pub fn render(items: &[Item], original_known: bool) -> String;
-// Item: package, origin, latest install if any, note if any
-```
+The rules, the example, the install command and the known limits are those of spec section 9. They replace the first version of this task, which took any repository labelled `o=Ubuntu` and piped the names through `xargs`; both were shown wrong with real apt.
 
 - [ ] **Step 1: Write failing tests:**
   - `matches_the_spec_example`: output equals the example in spec section 9.
-  - `reads_ubuntu_sources`: a repository labelled `o=Ubuntu` counts; `o=LP-PPA-example` and `o=UbuntuESM` do not.
-  - `finds_origins`: a package offered by any Ubuntu source is `Ubuntu`; one offered only by `https://apt.releases.hashicorp.com` is `Other` with that address; one only in `/var/lib/dpkg/status` is `Unknown`.
-  - `a_note_cannot_add_a_package`: the note `printer\nevil-package` leaves no uncommented `evil-package` line. Test `\r` and the command field too.
-  - `subtracts_the_original_install`, and `says_when_it_is_missing`: the first line is a comment saying that packages from the original install may be included.
-  - `is_stable`: the same data gives identical output, sorted by name.
+  - One for each rule of spec section 9, among them which repositories count, refusing without apt's lists, each part of the list, and `--output`.
+  - `a_note_cannot_add_a_package`, and a seeded random test: whatever notes, commands, folders and addresses hold, the uncommented lines that are not empty are exactly the active names.
   - `survives_a_closed_pipe`: writing to a closed pipe exits `0` with nothing on standard error.
 - [ ] **Step 2: Run** `make check`. Expected: fails because the functions do not exist.
-- [ ] **Step 3: Implement and connect.** `--output` writes a temporary file beside the target and renames it, so a failure never leaves half a list.
+- [ ] **Step 3: Implement and connect.**
 - [ ] **Step 4: Run** `make check`. Expected: pass.
 - [ ] **Step 5: Commit** `Export a commented package list`.
+- [ ] **Step 6: Try it with real apt** in `scripts/test-install.sh`, on Ubuntu 24.04 and 26.04, and add one plant for each part of the rule for which repositories count (`o=`, `v=`, `n=`, `-proposed`). `make plants` then reports 20 of 20.
 
 ---
 
@@ -427,7 +410,7 @@ pub fn render(items: &[Item], original_known: bool) -> String;
 **Files:** Modify `scripts/test-install.sh`, `scripts/plants.sh`, `README.md`; create `.claude/settings.json`. (`.github/workflows/check.yml` was created after Task 5.)
 
 - [ ] **Step 1: Add the full-circle test** to `make test-install`. In one container, install the hook, then install `hello` and `tree` from `/home/sam/web`, and save a note on `hello`. Check that `why hello` shows the folder and note, and export. In a second clean container, install from the list using the command in spec section 9, and check that both packages are present and marked manual.
-- [ ] **Step 2: Add three plants** and confirm `make plants` reports 19 of 19: `find_apt` returning the first apt process, `match_folders` accepting later lines, and `render` keeping newlines in notes. Each must fail at `tests` with its own test's name.
+- [ ] **Step 2: Add three plants** and confirm `make plants` reports 23 of 23: `find_apt` returning the first apt process, `match_folders` accepting later lines, and `render` keeping newlines in notes. Each must fail at `tests` with its own test's name.
 - [x] **Step 3 (done early, after Task 5): Write the CI workflow:** `make check`, `make plants`, `make test-install`, and `cargo audit` on `Cargo.lock`, on every push and once a week. Pin actions by commit, with read-only permissions.
 - [ ] **Step 4: Add the Stop hook** to `.claude/settings.json`. It runs `make check` and blocks with the failing step's output. If `stop_hook_active` is already true, it reports the failure without blocking again. Test it by breaking the formatting, seeing it block, and restoring the file.
 - [ ] **Step 5: Finish `README.md`,** started after Task 4. It should cover what it does, a short example, install and uninstall, what is recorded and where, what it cannot know, and the credit line.

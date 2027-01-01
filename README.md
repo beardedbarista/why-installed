@@ -132,6 +132,56 @@ without an `import`. Only `import` reads bash history. If apt logged an error in
 run of an install, `why` says that this package or another of the run may not have been
 fully installed.
 
+## The package list
+
+This is the part you take to the new machine:
+
+```
+dist/why-installed export --output packages.txt
+```
+
+It lists the packages you chose yourself, each with when, how, where and your note.
+An invented, shortened example:
+
+```
+# Made by why-installed on Ubuntu 24.04. Use it on the same release:
+# apt installs nothing at all if one name is not found.
+# Install: sudo apt-get update && sudo apt-get install -y $(grep -v '^#' THIS_FILE)
+
+# 2026-01-20 09:12 | apt install cups printer-driver-cups-pdf | folder unknown
+# Note: office printer
+printer-driver-cups-pdf
+
+# Not found in this computer's lists of Ubuntu packages. Add the source first, if one is shown.
+# terraform (https://apt.releases.hashicorp.com noble)
+#   2026-03-01 10:03 | apt install terraform | folder /home/alex/infra
+#   Note: work servers
+```
+
+On the new machine, install what is not commented out:
+
+```
+sudo apt-get update && sudo apt-get install -y $(grep -v '^#' packages.txt)
+```
+
+Use that exact form. Piped through `xargs`, a package that asks a question freezes.
+
+Commented out are packages that are not in Ubuntu's own repositories, boot loaders
+and kernels, which belong to the old computer, and packages for another
+architecture. Without `--output` the list is printed.
+
+Things to know before you trust it:
+
+- Use it on the same Ubuntu release. One name that is not found, and apt installs
+  nothing at all.
+- If Ubuntu was set up by its newer installer, there is no record of what came with
+  it, so the list holds some of that too, and says so at the top.
+- It holds your folders, commands and notes. Read it before you share it.
+- A repository that falsely calls itself Ubuntu is believed.
+
+The [design](docs/superpowers/specs/2026-12-29-why-installed-design.md#export) has
+every rule and limit.
+
 ## Development
 
 Everything runs in Docker, so the checks use the same compiler everywhere. They
