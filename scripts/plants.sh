@@ -173,6 +173,22 @@ mod planted {
     }
 }'
 
+# The four parts of the rule for which repositories count as Ubuntu's. Without
+# one of them, export lists packages that a new machine cannot install.
+rule() {
+  plant "$1" 'tests' 'counts_only_this_release_of_ubuntu ... FAILED' \
+    sed -i "$2" cli/src/export.rs
+}
+
+rule 'any origin counts as Ubuntu' \
+  's/let counts = origin == "Ubuntu"/let counts = !origin.is_empty()/'
+rule 'a repository without a version counts' \
+  's/&& field("v").is_some_and(.*)$/\&\& !release.is_empty()/'
+rule 'another release of Ubuntu counts' \
+  's/&& field("n") == Some(codename)/\&\& field("n").is_some()/'
+rule 'proposed updates count' \
+  's/ends_with("-proposed")/ends_with("-planted")/'
+
 echo "plants: $((total - ${#missed[@]})) of $total caught"
 if ((${#missed[@]} > 0)); then
   printf 'plants: not caught: %s\n' "${missed[@]}"

@@ -14,8 +14,8 @@ folder_scenarios=(quick-runs same-second failed-and-stopped six-at-once
   clock-set-back aptitude new-logs full-disk-0 full-disk-40 full-disk-110)
 scenarios=(record missing crash-signal crash-exit sleep reinstall uninstall
   kinds automatic broken-log short-write deleted-folder import
-  zone no-date hanging-date why "${folder_scenarios[@]}")
-scenarios_26=(record import "${folder_scenarios[@]}")
+  zone no-date hanging-date why export "${folder_scenarios[@]}")
+scenarios_26=(record import export "${folder_scenarios[@]}")
 
 # ---- on the host ----
 
@@ -1545,6 +1545,334 @@ scenario_full-disk-40() {
 
 scenario_full-disk-110() {
   full_disk 110
+}
+
+repos=/tmp/repos
+
+# offer REPO NAME VERSION: a package t-NAME, or NAME if that starts with `=`,
+# in the flat repository REPO.
+offer() {
+  local name=t-$2
+  [[ $2 != =* ]] || name=${2#=}
+  local built=/tmp/offer/$1/$name
+  mkdir -p "$repos/$1" "$built/DEBIAN"
+  printf '%s\n' "Package: $name" "Version: $3" 'Architecture: all' \
+    'Maintainer: Sam <sam@example.com>' 'Description: made for a test' \
+    >"$built/DEBIAN/control"
+  quietly dpkg-deb --root-owner-group -b "$built" "$repos/$1/$name.deb"
+}
+
+# publish REPO [FIELD=VALUE...]: indexes REPO, with these fields in its Release
+# file, and adds it to apt's sources.
+publish() {
+  local repo=$1 field options=()
+  shift
+  for field in "$@"; do
+    options+=(-o "APT::FTPArchive::Release::$field")
+  done
+  (cd "$repos/$repo" &&
+    apt-ftparchive packages . >Packages &&
+    apt-ftparchive "${options[@]}" release . >/tmp/Release &&
+    mv /tmp/Release Release)
+  echo "deb [trusted=yes] file:$repos/$repo ./" |
+    sudo tee "/etc/apt/sources.list.d/$repo.list" >/dev/null
+}
+
+# A package that asks a question when it is installed, and keeps the answer.
+offer_question() {
+  local built=/tmp/offer/asks
+  mkdir -p "$repos/asks" "$built/DEBIAN"
+  printf '%s\n' 'Package: t-asks' 'Version: 1' 'Architecture: all' 'Depends: debconf' \
+    'Maintainer: Sam <sam@example.com>' 'Description: made for a test' \
+    >"$built/DEBIAN/control"
+  printf '%s\n' 'Template: t-asks/licence' 'Type: boolean' 'Default: false' \
+    'Description: Accept the licence?' ' A made up licence.' >"$built/DEBIAN/templates"
+  printf '%s\n' '#!/bin/sh' 'set -e' '. /usr/share/debconf/confmodule' \
+    'db_input critical t-asks/licence || true' 'db_go || true' >"$built/DEBIAN/config"
+  printf '%s\n' '#!/bin/sh' 'set -e' '. /usr/share/debconf/confmodule' \
+    'db_get t-asks/licence' 'echo "ANSWER $RET" >/tmp/answer' >"$built/DEBIAN/postinst"
+  chmod 755 "$built/DEBIAN/config" "$built/DEBIAN/postinst"
+  quietly dpkg-deb --root-owner-group -b "$built" "$repos/asks/t-asks.deb"
+  publish asks Origin=Example
+}
+
+# run_export ARGS...: sets `status`, `out` and `err`.
+run_export() {
+  status=0
+  out=$(cd /tmp && /work/dist/why-installed export "$@" 2>/tmp/export.err) || status=$?
+  err=$(cat /tmp/export.err)
+}
+
+# The packages to install of the list on standard input, on one line.
+active() {
+  grep -v '^#' | grep . | paste -sd ' '
+}
+
+# part_of NAME: the part of the list in `out` that has NAME commented out.
+part_of() {
+  awk -v name="$1" '
+    /^# Tied to this computer/ { part = "tied" }
+    /^# For another architecture/ { part = "foreign" }
+    /^# Not found in/ { part = "not found" }
+    /^# [^ ]/ && $2 == name { print part }' <<<"$out"
+}
+
+# block NAME: the comment lines of the active package NAME, and its name.
+block() {
+  awk -v RS= -v name="$1" '{ count = split($0, lines, "\n") }
+    lines[count] == name' <<<"$out"
+}
+
+# check_refused WHAT TARGET ERR: `export --output TARGET` fails, says ERR and
+# leaves the file and its folder as they were.
+check_refused() {
+  local what=$1 target=$2 want=$3 before after
+  before=$(ls -A "${target%/*}" && cat "$target")
+  run_export --output "$target"
+  after=$(ls -A "${target%/*}" && cat "$target")
+  same "$what: exit code" 2 "$status"
+  if [[ $err == *"$want"* ]]; then
+    pass "$what: says why: $err"
+  else
+    fail "$what: says why" "$want" "$err"
+  fi
+  same "$what: the file and its folder are as they were" "$before" "$after"
+}
+
+# The list of `export` with real apt, and whether apt takes it.
+scenario_export() {
+  local codename version
+  codename=$(sed -n 's/^UBUNTU_CODENAME=//p' /etc/os-release)
+  version=$(sed -n 's/^VERSION_ID="\(.*\)"$/\1/p' /etc/os-release)
+  prepare
+  quietly sudo apt-get install -y apt-utils dialog whiptail
+  # What the image holds counts as the original install.
+  sudo install -d /var/log/installer
+  gzip -c /var/lib/dpkg/status | sudo tee /var/log/installer/initial-status.gz >/dev/null
+
+  # A stranger's repository that calls itself Ubuntu in its label only, and one
+  # that offers a newer `hello` than Ubuntu's.
+  offer named only 1
+  offer named =hello 99
+  publish named Origin=Example Label=Ubuntu "Version=$version" "Codename=$codename" \
+    "Suite=$codename"
+  # Says `o=Ubuntu`, as the debug symbols do, and has no version.
+  offer claims claims 1
+  publish claims Origin=Ubuntu "Codename=$codename" "Suite=$codename"
+  offer proposed proposed 1
+  publish proposed Origin=Ubuntu "Version=$version" "Codename=$codename" \
+    "Suite=$codename-proposed"
+  offer_question
+  # An older release of the real Ubuntu.
+  echo 'deb [trusted=yes] http://archive.ubuntu.com/ubuntu focal main' |
+    sudo tee /etc/apt/sources.list.d/older.list >/dev/null
+  sudo dpkg --add-architecture i386
+  quietly sudo apt-get update
+
+  local package
+  for package in t-only hello t-claims t-proposed libssl1.1 zlib1g:i386 linux-base \
+    grub-pc-bin jq tree; do
+    as_sam_in_web sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$package" ||
+      fail "installing $package" 'apt to succeed' 'it failed'
+  done
+  # Came along with jq, and is chosen later: apt logs nothing new.
+  as_sam_in_web sudo apt-get install -y libjq1
+  package local
+  (cd "$runs/local" && quietly sudo apt-get install -y ./p.deb)
+  local why=/work/dist/why-installed
+  "$why" why hello --note $'greets\nevil-package' >/dev/null
+  "$why" why t-only --note 'from a stranger' >/dev/null
+  "$why" why tree --note 'removed since' >/dev/null
+  quietly sudo apt-get remove -y tree
+
+  local from to took best=999999
+  for _ in 1 2 3 4 5; do
+    from=$(date +%s%N)
+    run_export
+    to=$(date +%s%N)
+    took=$(((to - from) / 1000000))
+    ((took >= best)) || best=$took
+  done
+  echo "export took $best ms at best of 5"
+  local list=$out
+  printf '%s\n' "$list"
+
+  same 'export: exit code' 0 "$status"
+  same 'export: errors' '' "$err"
+  same 'export: the first line' \
+    "# Made by why-installed on Ubuntu $version. Use it on the same release:" \
+    "$(head -n 1 <<<"$out")"
+  # One of these would be active with any part of the rule for Ubuntu's
+  # repositories left out.
+  same 'export: the active packages' 'hello jq libjq1' "$(active <<<"$out")"
+  for package in t-only t-claims t-proposed libssl1.1 t-local; do
+    same "export: $package" 'not found' "$(part_of "$package")"
+  done
+  for package in linux-base grub-pc-bin; do
+    same "export: $package" tied "$(part_of "$package")"
+  done
+  same 'export: zlib1g:i386' foreign "$(part_of zlib1g:i386)"
+  shows 'export: the command for the architecture' '#   sudo dpkg --add-architecture i386'
+  shows "export: a stranger's address" "# t-only (file:$repos/named ./)"
+  shows 'export: an older release' '# libssl1.1 (http://archive.ubuntu.com/ubuntu focal)'
+  shows 'export: a local package' '# t-local (no repository known)'
+  shows 'export: a note on a commented package' '#   Note: from a stranger'
+  same 'export: a removed package is not listed' 0 "$(grep -cw tree <<<"$out")"
+
+  local hello jq
+  hello=$(apt_time 'apt-get install -y hello')
+  jq=$(apt_time 'apt-get install -y jq')
+  same 'export: installed from elsewhere, with a note of two lines' \
+    "# $hello | apt-get install -y hello | folder /home/sam/web
+# Note: greets\\nevil-package
+# Installed here from file:$repos/named ./. Without that source, this installs Ubuntu's version.
+hello" "$(block hello)"
+  same 'export: came along, and was chosen later' \
+    "# $jq | came along with: apt-get install -y jq | folder /home/sam/web
+libjq1" "$(block libjq1)"
+  # Logged by apt under this computer's architecture, though built for all.
+  if grep -qx '#   .* | apt-get install -y t-only | folder /home/sam/web' <<<"$out"; then
+    pass 'export: the record of a package for all architectures'
+  else
+    fail 'export: the record of a package for all architectures' 'its command' "$out"
+  fi
+
+  local status=0
+  # shellcheck disable=SC2046 # the names are the words, as in the command
+  quietly sudo apt-get install -s $(grep -v '^#' <<<"$list") || status=$?
+  same 'apt-get install -s takes the active packages' 0 "$status"
+
+  # Pins, with priorities of other widths, change nothing.
+  printf '%s\n' 'Package: *' 'Pin: release o=Example' 'Pin-Priority: -10' '' \
+    'Package: hello' 'Pin: version 99*' 'Pin-Priority: 1001' |
+    sudo tee /etc/apt/preferences.d/trial >/dev/null
+  local pins
+  pins=$(apt-cache policy && apt-cache policy hello)
+  for package in ' -10 file:' ' 1001' 'Pinned packages:'; do
+    if [[ $pins == *"$package"* ]]; then
+      pass "apt shows the pin: $package"
+    else
+      fail 'apt shows the pins' "$package" "$pins"
+    fi
+  done
+  run_export
+  same 'export with pins: the same list' "$list" "$out"
+  sudo rm /etc/apt/preferences.d/trial
+
+  status=0
+  : >/tmp/export.status
+  # The reader has gone before the list is written.
+  (cd /tmp && sleep 1 && {
+    "$why" export 2>/tmp/export.err
+    echo $? >/tmp/export.status
+  }) | true || status=$?
+  same 'export, closed early: exit code' 0 "$(cat /tmp/export.status)"
+  same 'export, closed early: errors' '' "$(cat /tmp/export.err)"
+
+  status=0
+  sudo "$why" export >/dev/null 2>&1 || status=$?
+  same 'export with sudo exits' 2 "$status"
+
+  local folder=/tmp/lists
+  mkdir -p "$folder/real"
+  run_export --output "$folder/new"
+  same 'export --output: exit code and output' '0:' "$status:$out"
+  same 'export --output: the same list' "$list" "$(cat "$folder/new")"
+  same 'export --output: only its owner can read a new file' 600 "$(stat -c %a "$folder/new")"
+  echo old >"$folder/real/list"
+  chmod 640 "$folder/real/list"
+  # Not the group a new file of sam's would get.
+  chgrp adm "$folder/real/list"
+  ln -s real/list "$folder/link"
+  run_export --output "$folder/link"
+  same 'export --output onto a link: exit code' 0 "$status"
+  same 'export --output onto a link: it stays a link' real/list "$(readlink "$folder/link")"
+  same 'export --output onto a link: the file it leads to' "$list" "$(cat "$folder/real/list")"
+  same 'export --output onto a file: it keeps its permissions' 640 \
+    "$(stat -c %a "$folder/real/list")"
+  same 'export --output onto a file: it keeps its group' adm "$(stat -c %G "$folder/real/list")"
+  same 'export --output: nothing else is left' 'link new real list' \
+    "$(ls -A "$folder" "$folder/real" | grep -v '/\|^$' | paste -sd ' ')"
+
+  echo old >"$folder/real/list"
+  chmod 400 "$folder/real/list"
+  check_refused 'a write-protected file' "$folder/real/list" 'Permission denied'
+  status=0
+  (cd /tmp && "$why" export --output /dev/stdout 2>/tmp/export.err) | cat >/tmp/piped || status=$?
+  same 'export --output onto a pipe: exit code' 2 "$status"
+  same 'export --output onto a pipe: nothing written' '' "$(cat /tmp/piped)"
+
+  echo old >/full/list
+  dd if=/dev/zero of=/full/fill bs=4k 2>/dev/null || true
+  check_refused 'a full disk' /full/list 'No space left'
+  rm /full/fill
+
+  # Without apt's lists, nothing is written, since all would look unknown.
+  echo old >"$folder/new"
+  sudo mv /var/lib/apt/lists /tmp/apt-lists
+  sudo mkdir -p /var/lib/apt/lists/partial
+  sudo rm -f /var/cache/apt/*.bin
+  check_refused "apt's lists missing" "$folder/new" '`sudo apt update`'
+  sudo rm -r /var/lib/apt/lists
+  sudo mv /tmp/apt-lists /var/lib/apt/lists
+  # The main suite alone is missing: its updates are there.
+  mkdir /tmp/main-suite
+  sudo find /var/lib/apt/lists -maxdepth 1 -name "*_dists_${codename}_*" \
+    -exec mv -t /tmp/main-suite {} +
+  sudo rm -f /var/cache/apt/*.bin
+  check_refused 'the main suite missing' "$folder/new" '`sudo apt update`'
+  sudo find /tmp/main-suite -type f -exec mv -t /var/lib/apt/lists {} +
+  sudo rm -f /var/cache/apt/*.bin
+
+  sudo mv /var/log/installer/initial-status.gz /tmp/initial-status.gz
+  run_export
+  same 'the original list missing: exit code' 0 "$status"
+  same 'the original list missing: the first line' \
+    '# May include packages that came with the system: its list of original packages is missing.' \
+    "$(head -n 1 <<<"$out")"
+  echo 'not gzip' | sudo tee /var/log/installer/initial-status.gz >/dev/null
+  run_export
+  same 'the original list damaged: exit code and output' '2:' "$status:$out"
+  sudo mv /tmp/initial-status.gz /var/log/installer/initial-status.gz
+  sudo chmod 600 /var/log/installer/initial-status.gz
+  sudo chown root:root /var/log/installer/initial-status.gz
+  run_export
+  same 'the original list unreadable: exit code and output' '2:' "$status:$out"
+  sudo chmod 644 /var/log/installer/initial-status.gz
+
+  # The install command of the top lines, as a new machine would run it: by a
+  # user with sudo, at a terminal, with the normal dialog. jq is removed first,
+  # so that there is something to install again.
+  quietly sudo apt-get remove -y jq libjq1
+  printf '%s\nt-asks\n' "$list" >/tmp/install-list
+  sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/install-list|' >/tmp/install.sh
+  same 'the install command' \
+    "sudo apt-get update && sudo apt-get install -y \$(grep -v '^#' /tmp/install-list)" \
+    "$(cat /tmp/install.sh)"
+  rm -f "$terminal" /tmp/answer
+  status=0
+  (cd /tmp && TERM=xterm timeout 120 script -qefc 'bash /tmp/install.sh' /dev/null) \
+    >"$terminal" < <(
+    for _ in {1..10}; do
+      wait_for 'Accept the licence'
+      ! grep -qF 'Accept the licence' "$terminal" || break
+    done
+    sleep 1
+    # From No to Yes, and Enter.
+    type_keys '\033[D'
+    sleep 1
+    type_keys '\r'
+    sleep 10
+  ) || status=$?
+  same 'the install command: exit code' 0 "$status"
+  same 'the install command: the package could ask' 'ANSWER true' "$(cat /tmp/answer 2>&1)"
+  for package in t-asks jq libjq1 hello; do
+    if installed "$package"; then
+      pass "the install command: $package is installed"
+    else
+      fail 'the install command' "$package installed" "$(tail -n 20 "$terminal")"
+    fi
+  done
 }
 
 case "${1-}" in
