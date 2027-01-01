@@ -1549,14 +1549,14 @@ scenario_full-disk-110() {
 
 repos=/tmp/repos
 
-# offer REPO NAME VERSION: a package t-NAME, or NAME if that starts with `=`,
-# in the flat repository REPO.
+# offer REPO NAME VERSION [ARCHITECTURE]: a package t-NAME, or NAME if that
+# starts with `=`, in the flat repository REPO.
 offer() {
   local name=t-$2
   [[ $2 != =* ]] || name=${2#=}
   local built=/tmp/offer/$1/$name
   mkdir -p "$repos/$1" "$built/DEBIAN"
-  printf '%s\n' "Package: $name" "Version: $3" 'Architecture: all' \
+  printf '%s\n' "Package: $name" "Version: $3" "Architecture: ${4:-all}" \
     'Maintainer: Sam <sam@example.com>' 'Description: made for a test' \
     >"$built/DEBIAN/control"
   quietly dpkg-deb --root-owner-group -b "$built" "$repos/$1/$name.deb"
@@ -1694,6 +1694,107 @@ check_refused() {
   same "$what: the file and its folder are as they were" "$before" "$after"
 }
 
+# install_line LIST NAMES: writes to /tmp/names.sh the command of LIST's top
+# lines, on a file that holds NAMES.
+install_line() {
+  tr ' ' '\n' <<<"$2" >/tmp/names
+  sed -n 's/^# Install: //p' <<<"$1" | sed 's|THIS_FILE|/tmp/names|' >/tmp/names.sh
+}
+
+# run_line: runs it with no one to answer apt. Sets `status` and `out`.
+run_line() {
+  status=0
+  out=$(cd /tmp && bash /tmp/names.sh 2>&1 </dev/null) || status=$?
+}
+
+# check_installed WHAT PACKAGE... and check_not_installed WHAT PACKAGE...
+check_installed() {
+  local what=$1 package
+  shift
+  for package in "$@"; do
+    if installed "$package"; then
+      pass "$what: $package is installed"
+    else
+      fail "$what" "$package installed" "$out"
+    fi
+  done
+}
+
+check_not_installed() {
+  local what=$1 package
+  shift
+  for package in "$@"; do
+    if installed "$package"; then
+      fail "$what" "$package not installed" "$out"
+    else
+      pass "$what: $package is not installed"
+    fi
+  done
+}
+
+# missing_names LIST: what the command of LIST does with names that no
+# repository has, though apt could read them as patterns for others.
+missing_names() {
+  local pair name other status out
+  # Each missing name, and a package that it matches as a pattern.
+  for pair in 't-zq1.0 t-zq1.0-other' 't-zq++1 t-zqq1'; do
+    read -r name other <<<"$pair"
+    install_line "$1" "$name"
+    run_line
+    same "$name, missing: exit code" 100 "$status"
+    shows "$name, missing: apt says so" "Unable to locate package $name"
+    check_not_installed "$name, missing" "$other"
+    # The check bites: without the option, apt installs the other without asking.
+    sed -i 's/ -o APT::Cmd::Pattern-Only=true//' /tmp/names.sh
+    run_line
+    same "$name, without the option: exit code" 0 "$status"
+    check_installed "$name, without the option" "$other"
+    quietly sudo apt-get remove -y "$other"
+  done
+
+  install_line "$1" 't-zq-g++ t-zq-lib.2'
+  run_line
+  same 'existing names with + and .: exit code' 0 "$status"
+  check_installed 'existing names with + and .' t-zq-g++ t-zq-lib.2
+  status=0
+  quietly sudo apt-get install -s -o APT::Cmd::Pattern-Only=true g++ libstdc++6 || status=$?
+  same "apt takes Ubuntu's names with + and the option" 0 "$status"
+
+  # A limit that the design names: apt reads NAME+ as NAME, option or not.
+  install_line "$1" t-zqplain+
+  run_line
+  same 'a missing name that ends in +: exit code' 0 "$status"
+  check_installed 'a missing name that ends in +' t-zqplain
+}
+
+# Removes all that is of i386, and i386 itself, as on a new machine.
+forget_i386() {
+  local packages
+  mapfile -t packages < <(dpkg-query -W -f '${binary:Package}\n' | grep ':i386$')
+  # libc6:i386 counts as essential, and goes with the rest.
+  ((${#packages[@]} == 0)) ||
+    quietly sudo apt-get purge -y --allow-remove-essential "${packages[@]}"
+  quietly sudo dpkg --remove-architecture i386
+  quietly sudo apt-get update
+}
+
+# another_architecture LIST HEADING NAME: on a machine without i386, following
+# the commands under HEADING in LIST makes NAME installable.
+another_architecture() {
+  local status out what="$3, on a machine without i386"
+  forget_i386
+  install_line "$1" "$3"
+  run_line
+  same "$what: exit code" 100 "$status"
+  awk -v start="$2" 'index($0, start) == 1 { on = 1 } /^$/ { on = 0 }
+    on && /^#   sudo /' <<<"$1" | sed 's/^# *//' >/tmp/architecture.sh
+  quietly bash -e /tmp/architecture.sh || fail "$what" 'the commands to work' "$(cat /tmp/architecture.sh)"
+  install_line "$1" "$3"
+  run_line
+  same "$what, after the commands of the list: exit code" 0 "$status"
+  check_installed "$what, after the commands of the list" "$3"
+}
+
 # The list of `export` with real apt, and whether apt takes it.
 scenario_export() {
   local codename version
@@ -1718,6 +1819,16 @@ scenario_export() {
   publish proposed Origin=Ubuntu "Version=$version" "Codename=$codename" \
     "Suite=$codename-proposed"
   offer_question
+  # Of another architecture and not in Ubuntu, one of them a boot package.
+  offer foreign foreign 1 i386
+  offer foreign =grub-t-foreign 1 i386
+  publish foreign Origin=Example
+  # For the names that apt could read as patterns.
+  local offered
+  for offered in zq1.0-other zqq1 zq-g++ zq-lib.2 zqplain; do
+    offer patterns "$offered" 1
+  done
+  publish patterns Origin=Example
   # An older release of the real Ubuntu.
   echo 'deb [trusted=yes] http://archive.ubuntu.com/ubuntu focal main' |
     sudo tee /etc/apt/sources.list.d/older.list >/dev/null
@@ -1726,7 +1837,7 @@ scenario_export() {
 
   local package
   for package in t-only hello t-claims t-proposed libssl1.1 zlib1g:i386 linux-base \
-    grub-pc-bin jq tree; do
+    grub-pc-bin jq tree t-foreign:i386 grub-t-foreign:i386; do
     as_sam_in_web sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$package" ||
       fail "installing $package" 'apt to succeed' 'it failed'
   done
@@ -1760,10 +1871,10 @@ scenario_export() {
   # One of these would be active with any part of the rule for Ubuntu's
   # repositories left out.
   same 'export: the active packages' 'hello jq libjq1' "$(active <<<"$out")"
-  for package in t-only t-claims t-proposed libssl1.1 t-local; do
+  for package in t-only t-claims t-proposed libssl1.1 t-local t-foreign:i386; do
     same "export: $package" 'not found' "$(part_of "$package")"
   done
-  for package in linux-base grub-pc-bin; do
+  for package in linux-base grub-pc-bin grub-t-foreign:i386; do
     same "export: $package" tied "$(part_of "$package")"
   done
   same 'export: zlib1g:i386' foreign "$(part_of zlib1g:i386)"
@@ -1949,7 +2060,7 @@ libjq1" "$(block libjq1)"
   printf '%s\nt-asks\n' "$list" >/tmp/install-list
   sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/install-list|' >/tmp/install.sh
   same 'the install command' \
-    "sudo apt-get update && sudo apt-get install \$(grep -v '^#' /tmp/install-list)" \
+    "sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true \$(grep -v '^#' /tmp/install-list)" \
     "$(cat /tmp/install.sh)"
 
   answer_apt n
@@ -2058,6 +2169,12 @@ libjq1" "$(block libjq1)"
   shows 'a token in an address is left out' '# t-token (http://127.0.0.1:8765/token ./)'
   same 'no password or token in the list or the warnings' 0 \
     "$(grep -cE 'pa55word|t0ken|kim:' <<<"$out$err")"
+  # The server has gone, and the next updates must not look for it.
+  sudo rm /etc/apt/sources.list.d/private.list
+
+  missing_names "$list"
+  another_architecture "$list" '# Not found in' t-foreign:i386
+  another_architecture "$list" '# May not suit' grub-t-foreign:i386
 }
 
 case "${1-}" in

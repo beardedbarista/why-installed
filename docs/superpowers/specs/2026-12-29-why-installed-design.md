@@ -498,7 +498,7 @@ unknown | apt install jq | folder unknown
 ```
 # Made by why-installed on Ubuntu 24.04. Use it on the same release:
 # apt installs nothing at all if one name is not found.
-# Install: sudo apt-get update && sudo apt-get install $(grep -v '^#' THIS_FILE)
+# Install: sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' THIS_FILE)
 
 # 2026-02-05 08:30 | came along with: apt install jq | folder unknown
 libjq1
@@ -534,8 +534,10 @@ The lines that do not start with `#` are the packages to install, and blank line
 **What is in the list**
 
 - The packages from `apt-mark showmanual`, minus those in
-  `/var/log/installer/initial-status.gz`, by name and architecture. Each appears
-  once. With none left, the list is its top lines alone.
+  `/var/log/installer/initial-status.gz`, by name and architecture. One there
+  whose `Status:` says it is not installed, such as one removed and not purged,
+  does not count. Each appears once. With none left, the list is its top lines
+  alone.
 - If that file is missing, all are included, and the first line says `# May include
   packages that came with the system: its list of original packages is missing.` If
   it is there but cannot be read or unpacked, or lists no package, nothing is
@@ -583,10 +585,15 @@ each part, and an empty part is left out.
    architecture is added.
 4. *Active:* the rest.
 
+apt does not find a package of another architecture in the other two commented
+parts either, until its architecture is added. Each of them that holds one names
+the commands for all of its architectures under its heading.
+
 An active package whose installed version is in a listed repository, and in none of
 Ubuntu's, such as Firefox or Node.js from their makers, gets a line that says so.
 Not if that repository is Ubuntu Pro's (`UbuntuESM*`). If the installed version is
-in no repository, nothing is said: it may only be an older version of Ubuntu's.
+in no repository, nothing is said: it may only be an older version of Ubuntu's. A
+commented package that Ubuntu has gets the line too.
 
 **What each package says**
 
@@ -607,8 +614,11 @@ The system and release are `NAME` and `VERSION_ID` from `/etc/os-release`, each
 command. The list holds no date of its own, so the same data gives the same file.
 
 ```
-sudo apt-get update && sudo apt-get install $(grep -v '^#' FILE)
+sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' FILE)
 ```
+
+Without `-o APT::Cmd::Pattern-Only=true`, apt reads a missing name with `.`
+or `+` as a pattern and can install other packages.
 
 There is no `-y`, so that the person decides: apt shows what it would remove and
 asks, so read the REMOVED part before saying yes. It does not always ask before
@@ -636,6 +646,9 @@ answer apt's questions. A new machine must update apt's lists first.
 **Known limits**
 
 - On another release a name can be missing, and then nothing is installed.
+- apt reads `NAME+` as a request to install `NAME`. So a missing name that ends
+  in `+` installs the package without the `+`, if there is one, even with the
+  option.
 - The list of boot packages cannot be complete: one under a name that is not on it
   stays a package to install. If installing it would remove something, apt asks
   first.
@@ -819,8 +832,15 @@ On Ubuntu 24.04 alone:
   list could not be looked for. No system of that installer was tried.
 - A run took about 0.9 seconds, best of 5, in the container.
 
+- With a made-up repository, a missing name with `.` or `+` that matched another
+  package as a pattern made the command of the top lines fail with nothing
+  installed. Without the option, apt installed the other package. A missing name
+  that ends in `+` installed the name without it, with the option too.
+- On the container with i386 removed again, the commands named above the boot part
+  and the *Not found* part made their i386 packages installable.
+
 Not tried: a rebuild of another machine from a list, Ubuntu Pro switched on, a real
-PPA, phased updates, two exports at once, a machine upgraded from an older release,
+PPA, phased updates, a machine upgraded from an older release,
 a system set up by the newer installer, `--output` onto a file system without
 permissions, and derivatives of Ubuntu.
 

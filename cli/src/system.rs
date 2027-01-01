@@ -160,7 +160,7 @@ impl Computer for Host {
 
 /// The states of a package that is installed. One that waits for triggers, its
 /// own or another's, is.
-const INSTALLED: &[&str] = &["installed", "triggers-awaited", "triggers-pending"];
+pub(crate) const INSTALLED: &[&str] = &["installed", "triggers-awaited", "triggers-pending"];
 
 /// The packages `dpkg-query` lists as installed, from lines of state and name.
 fn installed_names(listing: &str) -> BTreeSet<String> {

@@ -265,7 +265,8 @@ fn origin(offers: &Offers, repositories: &BTreeMap<String, Repository>) -> Origi
 }
 
 /// The names in the installer's list of the original packages, as `apt-mark`
-/// would give them.
+/// would give them. One whose status says it is not installed did not come with
+/// the system.
 fn originals(status: &str, native: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for stanza in status.split("\n\n") {
@@ -273,6 +274,13 @@ fn originals(status: &str, native: &str) -> BTreeSet<String> {
         let Some(name) = field("Package: ") else {
             continue;
         };
+        // Such as `install ok installed`: the last word is the state.
+        if field("Status: ")
+            .and_then(|status| status.split_whitespace().last())
+            .is_some_and(|state| !system::INSTALLED.contains(&state))
+        {
+            continue;
+        }
         match field("Architecture: ").filter(|&arch| arch != native && arch != "all") {
             Some(arch) => names.insert(format!("{name}:{arch}")),
             None => names.insert(name.to_string()),
@@ -340,6 +348,44 @@ fn commented(item: &Item, with_address: bool) -> Vec<String> {
             .as_deref()
             .map(|note| format!("#   Note: {}", clean(note))),
     );
+    // Without a version in Ubuntu there is none to install instead.
+    if item.origin.ubuntu {
+        lines.extend(
+            item.origin
+                .elsewhere
+                .as_ref()
+                .map(|from| format!("#   {}", installed_from(from))),
+        );
+    }
+    lines
+}
+
+fn installed_from(from: &Place) -> String {
+    format!(
+        "Installed here from {}. Without that source, this installs Ubuntu's version.",
+        shown(from)
+    )
+}
+
+/// The commands that make apt find packages of these architectures.
+fn adding(architectures: &BTreeSet<String>) -> Vec<String> {
+    let mut lines: Vec<String> = architectures
+        .iter()
+        .map(|arch| format!("#   sudo dpkg --add-architecture {arch}"))
+        .collect();
+    lines.push("#   sudo apt-get update".to_string());
+    lines
+}
+
+/// The heading of a part that may hold some packages of other architectures.
+fn with_architectures(heading: &str, architectures: &BTreeSet<String>) -> Vec<String> {
+    let mut lines = vec![heading.to_string()];
+    if !architectures.is_empty() {
+        lines.push(
+            "# Some are for another architecture. Before installing those, also run:".to_string(),
+        );
+        lines.extend(adding(architectures));
+    }
     lines
 }
 
@@ -364,21 +410,26 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
     ));
     lines.push("# apt installs nothing at all if one name is not found.".to_string());
     lines.push(
-        "# Install: sudo apt-get update && sudo apt-get install $(grep -v '^#' THIS_FILE)"
+        "# Install: sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true \
+         $(grep -v '^#' THIS_FILE)"
             .to_string(),
     );
 
     let mut sorted: Vec<&Item> = items.iter().collect();
     sorted.sort_by(|one, other| one.name.cmp(&other.name));
     let (mut to_this, mut foreign, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
-    let mut architectures = BTreeSet::new();
+    // Of each commented part.
+    let [mut tied_to, mut foreign_to, mut elsewhere_to] = <[BTreeSet<String>; 3]>::default();
     for item in sorted {
+        let arch = item.name.split_once(':').map(|(_, arch)| clean(arch));
         if tied(&item.name) {
+            tied_to.extend(arch);
             to_this.extend(commented(item, !item.origin.ubuntu));
         } else if !item.origin.ubuntu {
+            elsewhere_to.extend(arch);
             elsewhere.extend(commented(item, true));
-        } else if let Some((_, arch)) = item.name.split_once(':') {
-            architectures.insert(clean(arch));
+        } else if let Some(arch) = arch {
+            foreign_to.insert(arch);
             foreign.extend(commented(item, false));
         } else {
             lines.push(String::new());
@@ -388,13 +439,12 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
                     .as_deref()
                     .map(|note| format!("# Note: {}", clean(note))),
             );
-            lines.extend(item.origin.elsewhere.as_ref().map(|from| {
-                format!(
-                    "# Installed here from {}. Without that source, this installs Ubuntu's \
-                     version.",
-                    shown(from)
-                )
-            }));
+            lines.extend(
+                item.origin
+                    .elsewhere
+                    .as_ref()
+                    .map(|from| format!("# {}", installed_from(from))),
+            );
             lines.push(clean(&item.name));
         }
     }
@@ -407,24 +457,22 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
         }
     };
     part(
-        vec!["# May not suit another computer: boot, kernel and installer packages.".to_string()],
+        with_architectures(
+            "# May not suit another computer: boot, kernel and installer packages.",
+            &tied_to,
+        ),
         to_this,
     );
     let mut heading =
         vec!["# For another architecture. First run these, then install them by name:".to_string()];
-    heading.extend(
-        architectures
-            .iter()
-            .map(|arch| format!("#   sudo dpkg --add-architecture {arch}")),
-    );
-    heading.push("#   sudo apt-get update".to_string());
+    heading.extend(adding(&foreign_to));
     part(heading, foreign);
     part(
-        vec![
+        with_architectures(
             "# Not found in this computer's lists of Ubuntu packages. Add the source first, if \
-             one is shown."
-                .to_string(),
-        ],
+             one is shown.",
+            &elsewhere_to,
+        ),
         elsewhere,
     );
     lines.into_iter().map(|line| line + "\n").collect()
@@ -1006,6 +1054,25 @@ mod tests {
         assert_eq!(found, ["bash", "libc6:i386", "odd", "tzdata"]);
     }
 
+    /// One removed and not purged is still written down, and did not come
+    /// with the system.
+    #[test]
+    fn subtracts_only_originals_that_were_installed() {
+        let stanza = |name: &str, status: &str| format!("Package: {name}\nStatus: {status}\n\n");
+        let status = [
+            stanza("here", "install ok installed"),
+            stanza("held", "hold ok installed"),
+            stanza("waiting", "install ok triggers-pending"),
+            stanza("awaiting", "install ok triggers-awaited"),
+            stanza("removed", "deinstall ok config-files"),
+            stanza("purged", "purge ok not-installed"),
+            stanza("halfway", "install ok half-installed"),
+        ]
+        .concat();
+        let found: Vec<String> = originals(&status, "amd64").into_iter().collect();
+        assert_eq!(found, ["awaiting", "held", "here", "waiting"]);
+    }
+
     /// Decision 2.
     #[test]
     fn writes_nothing_without_apts_lists() {
@@ -1076,7 +1143,7 @@ mod tests {
             "# Made by why-installed on unknown unknown. Use it on the same release:\n\
              # apt installs nothing at all if one name is not found.\n\
              # Install: sudo apt-get update && sudo apt-get install \
-             $(grep -v '^#' THIS_FILE)\n"
+             -o APT::Cmd::Pattern-Only=true $(grep -v '^#' THIS_FILE)\n"
         );
     }
 
@@ -1099,7 +1166,8 @@ mod tests {
     /// The owner's rule: nobody is shown a command that says yes for them.
     #[test]
     fn shows_no_command_that_says_yes_beforehand() {
-        let command = "sudo apt-get update && sudo apt-get install $(grep -v '^#' ";
+        let command = "sudo apt-get update && sudo apt-get install \
+                       -o APT::Cmd::Pattern-Only=true $(grep -v '^#' ";
         let readme = include_str!("../../README.md");
         let list = render(&System::default(), &[], None);
         for text in [SPEC, readme, &list] {
@@ -1386,9 +1454,15 @@ mod tests {
             for ubuntu in [true, false] {
                 let list = render(&System::default(), &[item(name, ubuntu)], None);
                 let address = if ubuntu { "" } else { " (no repository known)" };
+                let add = if name.ends_with(":i386") {
+                    "# Some are for another architecture. Before installing those, also \
+                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt-get update\n"
+                } else {
+                    ""
+                };
                 let part = format!(
-                    "\n# May not suit another computer: boot, kernel and installer packages.\n# {name}{address}\n\
-                     #   No install recorded.\n"
+                    "\n# May not suit another computer: boot, kernel and installer packages.\n\
+                     {add}# {name}{address}\n#   No install recorded.\n"
                 );
                 assert!(list.ends_with(&part), "{list}");
             }
@@ -1412,9 +1486,66 @@ mod tests {
                      --add-architecture i386\n#   sudo apt-get update\n# a:i386\n#   No install \
                      recorded.\n# b:armhf\n#   No install recorded.\n\n# Not found in this \
                      computer's lists of Ubuntu packages. Add the source first, if one is \
-                     shown.\n# c:i386 (no repository known)\n#   No install recorded.\n";
+                     shown.\n# Some are for another architecture. Before installing those, also \
+                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt-get update\n# \
+                     c:i386 (no repository known)\n#   No install recorded.\n";
         assert!(list.ends_with(parts), "{list}");
         assert_eq!(uncommented(&list), Vec::<String>::new());
+    }
+
+    /// apt finds no package of another architecture until it is added, in
+    /// whichever part it stands.
+    #[test]
+    fn names_the_architectures_of_each_commented_part() {
+        let items = [
+            item("grub-a:i386", true),
+            item("grub-b:armhf", false),
+            item("grub-c:i386", false),
+            item("d:riscv64", false),
+            item("e", false),
+        ];
+        let list = render(&System::default(), &items, None);
+        let some = "# Some are for another architecture. Before installing those, also run:\n";
+        let update = "#   sudo apt-get update\n";
+        let tied = format!(
+            "\n# May not suit another computer: boot, kernel and installer packages.\n{some}#   \
+             sudo dpkg --add-architecture armhf\n#   sudo dpkg --add-architecture \
+             i386\n{update}# grub-a:i386\n"
+        );
+        assert!(list.contains(&tied), "{list}");
+        let elsewhere = format!(
+            "Add the source first, if one is shown.\n{some}#   sudo dpkg --add-architecture \
+             riscv64\n{update}# d:riscv64 (no repository known)\n"
+        );
+        assert!(list.contains(&elsewhere), "{list}");
+        assert_eq!(uncommented(&list), Vec::<String>::new());
+    }
+
+    /// A commented package that Ubuntu has, but that is installed from
+    /// elsewhere, says so too.
+    #[test]
+    fn says_where_a_commented_package_came_from() {
+        let mut items = [
+            item("grub-pc", true),
+            item("a:i386", true),
+            item("b", false),
+        ];
+        for item in &mut items {
+            item.origin.elsewhere = Some(Place {
+                address: "https://example.com/apt".to_string(),
+                suite: "noble".to_string(),
+            });
+        }
+        items[0].note = Some("mine".to_string());
+        let list = render(&System::default(), &items, None);
+        let from = "#   Installed here from https://example.com/apt noble. Without that source, \
+                    this installs Ubuntu's version.\n";
+        let tied = format!("# grub-pc\n#   No install recorded.\n#   Note: mine\n{from}");
+        assert!(list.contains(&tied), "{list}");
+        let foreign = format!("# a:i386\n#   No install recorded.\n{from}");
+        assert!(list.contains(&foreign), "{list}");
+        // Ubuntu has no version of `b` to install instead.
+        assert_eq!(list.matches("Installed here from").count(), 2, "{list}");
     }
 
     #[test]
