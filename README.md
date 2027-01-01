@@ -146,8 +146,8 @@ An invented, shortened example:
 
 ```
 # Made by why-installed on Ubuntu 24.04. Use it on the same release:
-# apt installs nothing at all if one name is not found.
-# Install: sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' THIS_FILE)
+# If a name is not found, apt installs nothing. A renamed package is installed under its new name.
+# Install: sudo apt update && sudo apt install $(grep -v '^#' THIS_FILE)
 
 # 2026-01-20 09:12 | apt install cups printer-driver-cups-pdf | folder unknown
 # Note: office printer
@@ -162,14 +162,15 @@ printer-driver-cups-pdf
 On the new machine, install what is not commented out:
 
 ```
-sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' packages.txt)
+sudo apt update && sudo apt install $(grep -v '^#' packages.txt)
 ```
 
-Use that exact form. With `xargs`, you cannot answer apt's questions. Without
-`-o APT::Cmd::Pattern-Only=true`, apt reads a missing name with `.` or `+` as a
-pattern and can install other packages.
+Use that exact form. With `xargs`, you cannot answer apt's questions. Do not
+change `apt` to `apt-get`, which reads a missing name with `.` or `+` as a pattern
+and can install other packages.
 There is no `-y`, because you decide: apt asks before it removes anything, so read
-the REMOVED part before saying yes. It does not always ask before installing.
+what it says it will remove before saying yes. It does not always ask before
+installing.
 
 Commented out are packages that are not in Ubuntu's own repositories, the boot
 loaders it knows, kernels and installers, which may not suit another computer, and
@@ -177,9 +178,8 @@ packages for another architecture. Without `--output` the list is printed.
 
 Things to know before you trust it:
 
-- Use it on the same Ubuntu release. One name that is not found, and apt installs
-  nothing at all. The exception: apt reads `NAME+` as a request to install
-  `NAME`, so a missing name that ends in `+` can install the one without it.
+- Use it on the same Ubuntu release. If a name is not found, apt installs
+  nothing. A renamed package is installed under its new name.
 - If Ubuntu was set up by its newer installer, there is no record of what came with
   it, so the list holds some of that too, and says so at the top. That installer
   also closes the folder to users outside the `adm` group, and the top line then

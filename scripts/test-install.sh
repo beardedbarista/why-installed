@@ -1549,15 +1549,16 @@ scenario_full-disk-110() {
 
 repos=/tmp/repos
 
-# offer REPO NAME VERSION [ARCHITECTURE]: a package t-NAME, or NAME if that
-# starts with `=`, in the flat repository REPO.
+# offer REPO NAME VERSION [ARCHITECTURE [FIELD]]: a package t-NAME, or NAME if
+# that starts with `=`, in the flat repository REPO, with FIELD in its control
+# file.
 offer() {
   local name=t-$2
   [[ $2 != =* ]] || name=${2#=}
   local built=/tmp/offer/$1/$name
   mkdir -p "$repos/$1" "$built/DEBIAN"
   printf '%s\n' "Package: $name" "Version: $3" "Architecture: ${4:-all}" \
-    'Maintainer: Sam <sam@example.com>' 'Description: made for a test' \
+    'Maintainer: Sam <sam@example.com>' ${5:+"$5"} 'Description: made for a test' \
     >"$built/DEBIAN/control"
   quietly dpkg-deb --root-owner-group -b "$built" "$repos/$1/$name.deb"
 }
@@ -1640,8 +1641,8 @@ answer_apt() {
   (cd /tmp && TERM=xterm timeout 120 script -qefc 'bash /tmp/install.sh' /dev/null) \
     >"$terminal" < <(
     for _ in {1..6}; do
-      wait_for 'Do you want to continue?'
-      ! grep -qF 'Do you want to continue?' "$terminal" || break
+      wait_for 'ontinue? [Y/n]'
+      ! grep -qF 'ontinue? [Y/n]' "$terminal" || break
     done
     sleep 1
     type_keys "$1\r"
@@ -1658,7 +1659,8 @@ answer_apt() {
     fi
     sleep 10
   ) || status=$?
-  out=$(tr -d '\r' <"$terminal")
+  # Without apt's colours.
+  out=$(tr -d '\r' <"$terminal" | sed 's/\x1b\[[0-9;]*m//g')
 }
 
 # shows_in WHAT TEXT FOUND: FOUND holds TEXT.
@@ -1701,10 +1703,11 @@ install_line() {
   sed -n 's/^# Install: //p' <<<"$1" | sed 's|THIS_FILE|/tmp/names|' >/tmp/names.sh
 }
 
-# run_line: runs it with no one to answer apt. Sets `status` and `out`.
+# run_line [ANSWER]: runs it, with ANSWER or nothing for apt to read. Sets
+# `status` and `out`.
 run_line() {
   status=0
-  out=$(cd /tmp && bash /tmp/names.sh 2>&1 </dev/null) || status=$?
+  out=$(cd /tmp && bash /tmp/names.sh 2>&1 <<<"${1-}") || status=$?
 }
 
 # check_installed WHAT PACKAGE... and check_not_installed WHAT PACKAGE...
@@ -1732,39 +1735,87 @@ check_not_installed() {
   done
 }
 
+# check_missing LIST NAME: the command of LIST on NAME fails and names it.
+check_missing() {
+  install_line "$1" "$2"
+  run_line
+  same "$2, missing: exit code" 100 "$status"
+  shows "$2, missing: apt says so" "Unable to locate package $2"
+}
+
 # missing_names LIST: what the command of LIST does with names that no
-# repository has, though apt could read them as patterns for others.
+# repository has, though apt or apt-get could take them for others.
 missing_names() {
   local pair name other status out
-  # Each missing name, and a package that it matches as a pattern.
-  for pair in 't-zq1.0 t-zq1.0-other' 't-zq++1 t-zqq1'; do
+  # Each missing name, and a package that apt-get takes it to match.
+  for pair in 't-zr1.0 t-zr1.0-other' 't-zq++1 t-zqq1'; do
     read -r name other <<<"$pair"
-    install_line "$1" "$name"
-    run_line
-    same "$name, missing: exit code" 100 "$status"
-    shows "$name, missing: apt says so" "Unable to locate package $name"
+    check_missing "$1" "$name"
     check_not_installed "$name, missing" "$other"
-    # The check bites: without the option, apt installs the other without asking.
-    sed -i 's/ -o APT::Cmd::Pattern-Only=true//' /tmp/names.sh
+    # The check bites, and so the design says not to use apt-get.
+    sed -i 's/sudo apt install/sudo apt-get install/' /tmp/names.sh
     run_line
-    same "$name, without the option: exit code" 0 "$status"
-    check_installed "$name, without the option" "$other"
+    same "$name, with apt-get: exit code" 0 "$status"
+    check_installed "$name, with apt-get" "$other"
     quietly sudo apt-get remove -y "$other"
   done
 
-  install_line "$1" 't-zq-g++ t-zq-lib.2'
-  run_line
-  same 'existing names with + and .: exit code' 0 "$status"
-  check_installed 'existing names with + and .' t-zq-g++ t-zq-lib.2
-  status=0
-  quietly sudo apt-get install -s -o APT::Cmd::Pattern-Only=true g++ libstdc++6 || status=$?
-  same "apt takes Ubuntu's names with + and the option" 0 "$status"
-
-  # A limit that the design names: apt reads NAME+ as NAME, option or not.
+  # Beside a package with the shorter name, which `export` writes so.
+  check_missing "$1" t-zqplain+:native
+  check_not_installed 't-zqplain+:native, missing' t-zqplain
   install_line "$1" t-zqplain+
   run_line
-  same 'a missing name that ends in +: exit code' 0 "$status"
-  check_installed 'a missing name that ends in +' t-zqplain
+  same 'without :native: exit code' 0 "$status"
+  check_installed 'without :native, apt installs the shorter name' t-zqplain
+  check_missing "$1" t-zqplain-:native
+  check_installed 't-zqplain-:native, missing' t-zqplain
+  install_line "$1" t-zqplain-
+  run_line
+  shows 'without :native, apt would remove the shorter name' 'ontinue? [Y/n]'
+  quietly sudo apt-get remove -y t-zqplain
+
+  # Of another architecture, where the name ends in its architecture.
+  if dpkg --print-foreign-architectures | grep -qx i386; then
+    check_missing "$1" t-zqforeign+:i386
+    check_not_installed 't-zqforeign+:i386, missing' t-zqforeign:i386
+  fi
+
+  # A renamed package: only the new one provides the old name.
+  install_line "$1" t-zqold
+  run_line
+  same 'a renamed package: exit code' 0 "$status"
+  check_installed 'a renamed package: the new one' t-zqnew
+  quietly sudo apt-get remove -y t-zqnew
+}
+
+# The names of every package that is installed.
+all_installed() {
+  dpkg-query -W -f '${db:Status-Status} ${binary:Package}\n' | grep '^installed ' | sort
+}
+
+# plus_names: a list written by `export`, with names that end in + or -,
+# installs exactly those, and apt marks them as chosen.
+plus_names() {
+  local status out list chosen before what
+  what="names that end in + or -, foreign architectures: $(dpkg --print-foreign-architectures | paste -sd ' ')"
+  quietly sudo apt-get install -y t-zx+ t-zy t-zy+ t-zm- minisat+
+  chosen=$(apt-mark showmanual | sort)
+  before=$(all_installed)
+  run_export
+  list=$out
+  same "$what: as written" 'minisat+:native t-zm-:native t-zx+:native t-zy t-zy+:native' \
+    "$(active <<<"$list" | tr ' ' '\n' | grep -E '^(minisat|t-z)' | paste -sd ' ')"
+  quietly sudo apt-get purge -y t-zx+ t-zy t-zy+ t-zm- minisat+
+  # The whole list, as a person would install it, and yes if apt asks.
+  printf '%s\n' "$list" >/tmp/plus-list
+  sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/plus-list|' >/tmp/names.sh
+  run_line y
+  same "$what: exit code" 0 "$status"
+  check_installed "$what" minisat+ t-zm- t-zx+ t-zy t-zy+
+  check_not_installed "$what" minisat t-zm t-zx
+  same "$what: the same packages as before" "$before" "$(all_installed)"
+  same "$what: the same ones are chosen" "$chosen" "$(apt-mark showmanual | sort)"
+  quietly sudo apt-get purge -y t-zx+ t-zy t-zy+ t-zm- minisat+
 }
 
 # Removes all that is of i386, and i386 itself, as on a new machine.
@@ -1825,9 +1876,11 @@ scenario_export() {
   publish foreign Origin=Example
   # For the names that apt could read as patterns.
   local offered
-  for offered in zq1.0-other zqq1 zq-g++ zq-lib.2 zqplain; do
+  for offered in zr1.0-other zqq1 zqplain; do
     offer patterns "$offered" 1
   done
+  offer patterns zqnew 1 all 'Provides: t-zqold'
+  offer patterns zqforeign 1 i386
   publish patterns Origin=Example
   # An older release of the real Ubuntu.
   echo 'deb [trusted=yes] http://archive.ubuntu.com/ubuntu focal main' |
@@ -1905,8 +1958,8 @@ libjq1" "$(block libjq1)"
 
   local status=0
   # shellcheck disable=SC2046 # the names are the words, as in the command
-  quietly sudo apt-get install -s $(grep -v '^#' <<<"$list") || status=$?
-  same 'apt-get install -s takes the active packages' 0 "$status"
+  quietly sudo apt install -s $(grep -v '^#' <<<"$list") || status=$?
+  same 'apt install -s takes the active packages' 0 "$status"
 
   # Pins, with priorities of other widths, change nothing.
   printf '%s\n' 'Package: *' 'Pin: release o=Example' 'Pin-Priority: -10' '' \
@@ -2060,11 +2113,11 @@ libjq1" "$(block libjq1)"
   printf '%s\nt-asks\n' "$list" >/tmp/install-list
   sed -n 's/^# Install: //p' <<<"$list" | sed 's|THIS_FILE|/tmp/install-list|' >/tmp/install.sh
   same 'the install command' \
-    "sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true \$(grep -v '^#' /tmp/install-list)" \
+    "sudo apt update && sudo apt install \$(grep -v '^#' /tmp/install-list)" \
     "$(cat /tmp/install.sh)"
 
   answer_apt n
-  shows 'the install command: apt asks before it goes on' 'Do you want to continue?'
+  shows 'the install command: apt asks before it goes on' 'ontinue? [Y/n]'
   same 'the install command, answered no: exit code' 1 "$status"
   for package in t-asks jq libjq1 hello; do
     if installed "$package"; then
@@ -2090,7 +2143,8 @@ libjq1" "$(block libjq1)"
   printf '%s\ngrub-xen\n' "$list" >/tmp/install-list
   answer_apt n
   local removed
-  removed=$(awk '/^The following packages will be REMOVED:/ { on = 1; next }
+  # The heading of apt 2, and of apt 3.
+  removed=$(awk '/^(The following packages will be REMOVED|REMOVING):/ { on = 1; next }
     /^[^ ]/ { on = 0 }
     on' <<<"$out")
   if [[ " ${removed//$'\n'/ } " == *' grub-pc '* ]]; then
@@ -2107,8 +2161,12 @@ libjq1" "$(block libjq1)"
   # As many names as packages to install: apt asks all the same, as it removes.
   printf 'hello\ngrub-xen\n' >/tmp/install-list
   answer_apt n
-  shows 'a removal with matching counts: two to install' '2 newly installed, 2 to remove'
-  shows 'a removal with matching counts: apt asks' 'Do you want to continue?'
+  if grep -qE '2 newly installed, 2 to remove|Installing: 2, Removing: 2' <<<"$out"; then
+    pass 'a removal with matching counts: two to install and two to remove'
+  else
+    fail 'a removal with matching counts' 'two to install and two to remove' "$out"
+  fi
+  shows 'a removal with matching counts: apt asks' 'ontinue? [Y/n]'
   if installed grub-pc; then
     pass 'a removal with matching counts, answered no: grub-pc is kept'
   else
@@ -2175,6 +2233,19 @@ libjq1" "$(block libjq1)"
   missing_names "$list"
   another_architecture "$list" '# Not found in' t-foreign:i386
   another_architecture "$list" '# May not suit' grub-t-foreign:i386
+
+  # Made to count as Ubuntu's, so that these stay packages to install.
+  local ends
+  for ends in zx zx+ zy zy+ zm zm-; do
+    offer plus "$ends" 1
+  done
+  publish plus Origin=Ubuntu "Version=$version" "Codename=$codename" "Suite=$codename"
+  quietly sudo apt-get update
+  # With i386 switched on, and then without it.
+  plus_names
+  forget_i386
+  missing_names "$list"
+  plus_names
 }
 
 case "${1-}" in

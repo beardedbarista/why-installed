@@ -497,8 +497,8 @@ unknown | apt install jq | folder unknown
 
 ```
 # Made by why-installed on Ubuntu 24.04. Use it on the same release:
-# apt installs nothing at all if one name is not found.
-# Install: sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' THIS_FILE)
+# If a name is not found, apt installs nothing. A renamed package is installed under its new name.
+# Install: sudo apt update && sudo apt install $(grep -v '^#' THIS_FILE)
 
 # 2026-02-05 08:30 | came along with: apt install jq | folder unknown
 libjq1
@@ -517,7 +517,7 @@ printer-driver-cups-pdf
 
 # For another architecture. First run these, then install them by name:
 #   sudo dpkg --add-architecture i386
-#   sudo apt-get update
+#   sudo apt update
 # libexample1:i386
 #   2026-02-10 16:22 | apt install libexample1:i386 | folder unknown
 
@@ -530,6 +530,10 @@ printer-driver-cups-pdf
 ```
 
 The lines that do not start with `#` are the packages to install, and blank lines.
+A name that ends in `+` or `-` is written with `:native` after it, as in
+`g++:native`: apt reads `NAME+` as a request to install `NAME`, and `NAME-` as one
+to remove it, if it finds no package of the whole name. The lines left after
+`grep -v '^#'` are therefore the active names, some with that one suffix.
 
 **What is in the list**
 
@@ -610,18 +614,18 @@ another and was chosen later, apt logs nothing new.
 **Top lines**
 
 The system and release are `NAME` and `VERSION_ID` from `/etc/os-release`, each
-`unknown` if missing. Then that one missing name stops everything, and the install
-command. The list holds no date of its own, so the same data gives the same file.
+`unknown` if missing. Then what apt does with a name it does not find, and the
+install command. The list holds no date of its own, so the same data gives the same file.
 
 ```
-sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true $(grep -v '^#' FILE)
+sudo apt update && sudo apt install $(grep -v '^#' FILE)
 ```
 
-Without `-o APT::Cmd::Pattern-Only=true`, apt reads a missing name with `.`
-or `+` as a pattern and can install other packages.
+Do not change `apt` to `apt-get`, which reads a missing name with `.` or `+` as a
+pattern and can install other packages.
 
 There is no `-y`, so that the person decides: apt shows what it would remove and
-asks, so read the REMOVED part before saying yes. It does not always ask before
+asks, so read what it says it will remove before saying yes. It does not always ask before
 installing: when nothing is removed and it installs as many packages as the command
 names, it goes on, even if some of them are others than those named.
 
@@ -646,9 +650,8 @@ answer apt's questions. A new machine must update apt's lists first.
 **Known limits**
 
 - On another release a name can be missing, and then nothing is installed.
-- apt reads `NAME+` as a request to install `NAME`. So a missing name that ends
-  in `+` installs the package without the `+`, if there is one, even with the
-  option.
+- A name that apt finds only as something that one other package provides, such
+  as that of a renamed package, installs that package under its new name.
 - The list of boot packages cannot be complete: one under a name that is not on it
   stays a package to install. If installing it would remove something, apt asks
   first.
@@ -822,7 +825,7 @@ On Ubuntu 24.04 alone:
   pseudo-terminal, asked when it would install more packages than the command
   named: `n` installed nothing, and after `y` a package asked its question in the
   dialog and got the answer. With `grub-xen` added to a list on a machine with
-  `grub-pc`, apt showed `grub-pc` under REMOVED, and `n` kept it, also when the
+  `grub-pc`, apt showed `grub-pc` among what it would remove, and `n` kept it, also when the
   counts matched. In trials by hand, apt 2.8.4 and 3.2.1 installed two packages
   that were not named, without asking, when the counts matched and nothing was
   removed.
@@ -832,10 +835,11 @@ On Ubuntu 24.04 alone:
   list could not be looked for. No system of that installer was tried.
 - A run took about 0.9 seconds, best of 5, in the container.
 
-- With a made-up repository, a missing name with `.` or `+` that matched another
-  package as a pattern made the command of the top lines fail with nothing
-  installed. Without the option, apt installed the other package. A missing name
-  that ends in `+` installed the name without it, with the option too.
+- With a made-up repository, the command of the top lines failed with nothing
+  installed for a missing name with `.` or `+` that `apt-get` would read as a
+  pattern, and for a missing `NAME+:native` or `NAME-:native` beside `NAME`.
+  A list with names that end in `+` or `-` installed exactly those, marked as
+  chosen, with and without i386 added.
 - On the container with i386 removed again, the commands named above the boot part
   and the *Not found* part made their i386 packages installable.
 

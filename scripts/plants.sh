@@ -194,6 +194,11 @@ plant 'fewer boot packages are tied to the computer' 'tests' \
   'puts_each_package_in_one_part ... FAILED' \
   sed -i 's/\["grub", "systemd-boot",/["grub-pc", "systemd-boot",/' cli/src/export.rs
 
+# A missing name that ends in + would install the one without it.
+plant 'a name that ends in + or - is written as it is' 'tests' \
+  'writes_native_after_a_name_that_apt_would_read_as_a_request ... FAILED' \
+  sed -i "s/ends_with(\['+', '-'\])/ends_with(['*', '?'])/" cli/src/export.rs
+
 echo "plants: $((total - ${#missed[@]})) of $total caught"
 if ((${#missed[@]} > 0)); then
   printf 'plants: not caught: %s\n' "${missed[@]}"

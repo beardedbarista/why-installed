@@ -373,7 +373,7 @@ fn adding(architectures: &BTreeSet<String>) -> Vec<String> {
         .iter()
         .map(|arch| format!("#   sudo dpkg --add-architecture {arch}"))
         .collect();
-    lines.push("#   sudo apt-get update".to_string());
+    lines.push("#   sudo apt update".to_string());
     lines
 }
 
@@ -387,6 +387,18 @@ fn with_architectures(heading: &str, architectures: &BTreeSet<String>) -> Vec<St
         lines.extend(adding(architectures));
     }
     lines
+}
+
+/// The name as the command takes it. apt reads `NAME+` as a request to install
+/// `NAME`, and `NAME-` as one to remove it, if it finds no package of the whole
+/// name. With its architecture after it, the name ends in neither.
+fn typed(name: &str) -> String {
+    let name = clean(name);
+    if name.ends_with(['+', '-']) {
+        format!("{name}:native")
+    } else {
+        name
+    }
 }
 
 /// The list. Every line that is not a package to install is empty or starts
@@ -408,11 +420,13 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
         or_unknown(&system.name),
         or_unknown(&system.release)
     ));
-    lines.push("# apt installs nothing at all if one name is not found.".to_string());
     lines.push(
-        "# Install: sudo apt-get update && sudo apt-get install -o APT::Cmd::Pattern-Only=true \
-         $(grep -v '^#' THIS_FILE)"
+        "# If a name is not found, apt installs nothing. A renamed package is installed under its \
+         new name."
             .to_string(),
+    );
+    lines.push(
+        "# Install: sudo apt update && sudo apt install $(grep -v '^#' THIS_FILE)".to_string(),
     );
 
     let mut sorted: Vec<&Item> = items.iter().collect();
@@ -445,7 +459,7 @@ fn render(system: &System, items: &[Item], unlisted: Option<Unlisted>) -> String
                     .as_ref()
                     .map(|from| format!("# {}", installed_from(from))),
             );
-            lines.push(clean(&item.name));
+            lines.push(typed(&item.name));
         }
     }
 
@@ -1141,9 +1155,9 @@ mod tests {
         assert_eq!(
             text,
             "# Made by why-installed on unknown unknown. Use it on the same release:\n\
-             # apt installs nothing at all if one name is not found.\n\
-             # Install: sudo apt-get update && sudo apt-get install \
-             -o APT::Cmd::Pattern-Only=true $(grep -v '^#' THIS_FILE)\n"
+             # If a name is not found, apt installs nothing. A renamed package is installed \
+             under its new name.\n\
+             # Install: sudo apt update && sudo apt install $(grep -v '^#' THIS_FILE)\n"
         );
     }
 
@@ -1166,14 +1180,15 @@ mod tests {
     /// The owner's rule: nobody is shown a command that says yes for them.
     #[test]
     fn shows_no_command_that_says_yes_beforehand() {
-        let command = "sudo apt-get update && sudo apt-get install \
-                       -o APT::Cmd::Pattern-Only=true $(grep -v '^#' ";
+        let command = "sudo apt update && sudo apt install $(grep -v '^#' ";
         let readme = include_str!("../../README.md");
         let list = render(&System::default(), &[], None);
         for text in [SPEC, readme, &list] {
             assert!(text.contains(command), "{text}");
             for line in text.lines().filter(|line| line.contains("$(grep")) {
                 assert!(!line.contains(" -y"), "{line}");
+                // `apt-get` reads `NAME:native` that it does not find as a pattern.
+                assert!(!line.contains("apt-get"), "{line}");
             }
         }
     }
@@ -1456,7 +1471,7 @@ mod tests {
                 let address = if ubuntu { "" } else { " (no repository known)" };
                 let add = if name.ends_with(":i386") {
                     "# Some are for another architecture. Before installing those, also \
-                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt-get update\n"
+                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt update\n"
                 } else {
                     ""
                 };
@@ -1469,8 +1484,9 @@ mod tests {
         }
         for name in active {
             let list = render(&System::default(), &[item(name, true)], None);
+            let written = name.replace("86+", "86+:native");
             assert!(
-                list.ends_with(&format!("\n\n# No install recorded.\n{name}\n")),
+                list.ends_with(&format!("\n\n# No install recorded.\n{written}\n")),
                 "{list}"
             );
         }
@@ -1483,11 +1499,11 @@ mod tests {
         let list = render(&System::default(), &items, None);
         let parts = "\n\n# For another architecture. First run these, then install them by \
                      name:\n#   sudo dpkg --add-architecture armhf\n#   sudo dpkg \
-                     --add-architecture i386\n#   sudo apt-get update\n# a:i386\n#   No install \
+                     --add-architecture i386\n#   sudo apt update\n# a:i386\n#   No install \
                      recorded.\n# b:armhf\n#   No install recorded.\n\n# Not found in this \
                      computer's lists of Ubuntu packages. Add the source first, if one is \
                      shown.\n# Some are for another architecture. Before installing those, also \
-                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt-get update\n# \
+                     run:\n#   sudo dpkg --add-architecture i386\n#   sudo apt update\n# \
                      c:i386 (no repository known)\n#   No install recorded.\n";
         assert!(list.ends_with(parts), "{list}");
         assert_eq!(uncommented(&list), Vec::<String>::new());
@@ -1506,7 +1522,7 @@ mod tests {
         ];
         let list = render(&System::default(), &items, None);
         let some = "# Some are for another architecture. Before installing those, also run:\n";
-        let update = "#   sudo apt-get update\n";
+        let update = "#   sudo apt update\n";
         let tied = format!(
             "\n# May not suit another computer: boot, kernel and installer packages.\n{some}#   \
              sudo dpkg --add-architecture armhf\n#   sudo dpkg --add-architecture \
@@ -1546,6 +1562,35 @@ mod tests {
         assert!(list.contains(&foreign), "{list}");
         // Ubuntu has no version of `b` to install instead.
         assert_eq!(list.matches("Installed here from").count(), 2, "{list}");
+    }
+
+    /// apt reads `NAME+` as a request to install `NAME`, and `NAME-` as one to
+    /// remove it, if it finds no package of the whole name.
+    #[test]
+    fn writes_native_after_a_name_that_apt_would_read_as_a_request() {
+        let items = [
+            item("a.b", true),
+            item("c+d-e", true),
+            item("g++", true),
+            item("x-", true),
+            // Commented out, and not to be installed as they are written.
+            item("grub+", true),
+            item("y+", false),
+            // It ends in its architecture.
+            item("z+:i386", true),
+        ];
+        let list = render(&System::default(), &items, None);
+        assert_eq!(
+            uncommented(&list),
+            ["a.b", "c+d-e", "g++:native", "x-:native"]
+        );
+        for commented in [
+            "\n# grub+\n",
+            "\n# y+ (no repository known)\n",
+            "\n# z+:i386\n",
+        ] {
+            assert!(list.contains(commented), "{list}");
+        }
     }
 
     #[test]
@@ -1636,6 +1681,8 @@ mod tests {
             "linux-generic",
             "missing",
             "other-active",
+            "plus+",
+            "with-dash-",
         ];
         for round in 0..200_usize {
             let mut text = || {
@@ -1678,7 +1725,12 @@ mod tests {
             let list = render(&system, &items, unlisted[round % 3]);
             assert_eq!(
                 uncommented(&list),
-                ["active", "other-active"],
+                [
+                    "active",
+                    "other-active",
+                    "plus+:native",
+                    "with-dash-:native"
+                ],
                 "{round}: {list:?}"
             );
             assert!(
